@@ -214,6 +214,11 @@ export interface PosOrderInput {
   /** Ce que le client remet, par moyen (avant monnaie rendue). */
   tendered: OrderPayment[];
   notes: string;
+  /**
+   * Addition ouverte (sur place uniquement) : la commande part en cuisine sans
+   * être encaissée ; elle sera réglée avec le reste de la table (/admin/tables).
+   */
+  deferPayment?: boolean;
 }
 
 export interface PosOrderIds {
@@ -265,7 +270,20 @@ export function buildPosOrder(
     if (err) return { ok: false, error: err };
   }
   const totals = computeTicketTotals(input.lines, input.discount);
-  const settlement = settlePayments(totals.totalFcfa, input.tendered);
+  const deferred = input.deferPayment === true;
+  if (deferred && input.serviceType !== "dine_in") {
+    return { ok: false, error: "Seule une commande sur place peut rester sur l'addition." };
+  }
+  const settlement: PaymentSettlement = deferred
+    ? {
+        ok: true,
+        error: null,
+        tenderedFcfa: 0,
+        remainingFcfa: totals.totalFcfa,
+        changeFcfa: 0,
+        recordedPayments: [],
+      }
+    : settlePayments(totals.totalFcfa, input.tendered);
   if (!settlement.ok) {
     return { ok: false, error: settlement.error ?? "Paiement invalide." };
   }
@@ -286,8 +304,9 @@ export function buildPosOrder(
     delivery_lat: null,
     delivery_lng: null,
     delivery_fee_fcfa: 0,
+    // Addition ouverte : "cash" n'est qu'une valeur provisoire, remplacée à l'encaissement
     payment_method: resolvePaymentMethod(settlement.recordedPayments),
-    payment_status: "paid",
+    payment_status: deferred ? "pending" : "paid",
     order_status: "pending",
     notes: input.notes.trim() || null,
     total_fcfa: totals.totalFcfa,

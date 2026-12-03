@@ -103,7 +103,23 @@ export interface Order {
   /** Détail des encaissements (paiement mixte). Absent : un seul moyen, payment_method. */
   payments?: OrderPayment[];
   cash_session_id?: string | null;
+  /** Passage à "ready" (KDS) : sert au temps moyen de préparation. */
+  ready_at?: string | null;
+  /** Passage à "completed" (servie / livrée) : sert au temps moyen de livraison. */
+  completed_at?: string | null;
 }
+
+/** Table de la salle. Son statut n'est pas stocké : il est déduit des commandes (lib/tables.ts). */
+export interface RestaurantTable {
+  id: string;
+  table_number: number;
+  label: string;
+  zone: string;
+  capacity: number;
+  is_active: boolean;
+}
+
+export type TableStatus = "free" | "occupied" | "ready" | "billing";
 
 export interface OrderPayment {
   method: PaymentMethod;

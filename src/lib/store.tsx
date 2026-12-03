@@ -17,8 +17,10 @@ import {
   Order,
   OrderStatus,
   PaymentMethod,
+  OrderPayment,
   PaymentStatus,
   Product,
+  RestaurantTable,
   SelectedOptionMap,
   ServiceType,
   StaffRole,
@@ -43,12 +45,19 @@ import {
   PosOrderInput,
   ZReport,
 } from "@/lib/caisse";
+import {
+  buildDefaultTables,
+  getTableOpenOrders,
+  settleTable,
+  validateTable,
+} from "@/lib/tables";
 
 /** Commandes avec leurs lignes et leurs encaissements (order_payments). */
 const ORDER_SELECT = "*, items:order_items(*), payments:order_payments(method, amount_fcfa)";
 
 const STORAGE_KEYS = {
   cashSessions: "street_chicken_cash_sessions_v1",
+  tables: "street_chicken_tables_v1",
   cart: "street_chicken_cart_v1",
   products: "street_chicken_products_v1",
   categories: "street_chicken_categories_v1",
@@ -139,6 +148,18 @@ interface StreetChickenContextValue {
     countedCashFcfa: number,
     notes: string
   ) => Promise<{ session: CashSession; report: ZReport }>;
+  // Salle & tables
+  tables: RestaurantTable[];
+  upsertTable: (table: RestaurantTable) => Promise<void>;
+  deleteTable: (tableId: string) => Promise<void>;
+  /** Encaisse toute l'addition ouverte d'une table (paiement mixte possible). */
+  settleTableBill: (
+    tableNumber: number,
+    tendered: OrderPayment[]
+  ) => Promise<{ settlement: PaymentSettlement; dueFcfa: number; orders: Order[] }>;
+  // Dashboard
+  /** Commandes créées dans [fromIso, toIso[ (requête dédiée en mode Supabase). */
+  fetchOrdersBetween: (fromIso: string, toIso: string) => Promise<Order[]>;
 }
 
 /** Erreur métier de la caisse, affichable telle quelle à l'utilisateur. */
@@ -210,6 +231,7 @@ export function StreetChickenProvider({
   const [isCartOpen, setIsCartOpen] = useState(false);
   const [staffRole, setStaffRoleState] = useState<StaffRole | null>(null);
   const [cashSessions, setCashSessions] = useState<CashSession[]>([]);
+  const [tables, setTables] = useState<RestaurantTable[]>(buildDefaultTables);
 
   const channelRef = useRef<BroadcastChannel | null>(null);
 
@@ -226,6 +248,7 @@ export function StreetChickenProvider({
     setOrders(readStorage(STORAGE_KEYS.orders, DEMO_ORDERS));
     setCart(readStorage(STORAGE_KEYS.cart, []));
     setCashSessions(readStorage<CashSession[]>(STORAGE_KEYS.cashSessions, []));
+    setTables(readStorage<RestaurantTable[]>(STORAGE_KEYS.tables, buildDefaultTables()));
 
     const storedService = readStorage<Partial<ServiceConfig>>(
       STORAGE_KEYS.serviceConfig,
@@ -249,7 +272,7 @@ export function StreetChickenProvider({
     const supabase = getSupabaseClient();
     if (!supabase) return;
 
-    const [catRes, prodRes, vidRes, ordRes, cashRes] = await Promise.all([
+    const [catRes, prodRes, vidRes, ordRes, cashRes, tablesRes] = await Promise.all([
       supabase.from("categories").select("*").order("display_order"),
       supabase.from("products").select("*").order("name"),
       supabase.from("landing_videos").select("*").order("display_order"),
@@ -264,6 +287,7 @@ export function StreetChickenProvider({
         .select("*")
         .order("opened_at", { ascending: false })
         .limit(30),
+      supabase.from("restaurant_tables").select("*").order("table_number"),
     ]);
 
     if (catRes.data?.length) setCategories(catRes.data as Category[]);
@@ -281,6 +305,8 @@ export function StreetChickenProvider({
       if (fallback.data) setOrders(fallback.data as Order[]);
     }
     if (cashRes.data) setCashSessions(cashRes.data as CashSession[]);
+    // Migration tables pas appliquée (erreur) : on garde le plan par défaut
+    if (tablesRes.data) setTables(tablesRes.data as RestaurantTable[]);
   }, []);
 
   useEffect(() => {
@@ -331,6 +357,11 @@ export function StreetChickenProvider({
           .on(
             "postgres_changes",
             { event: "*", schema: "public", table: "cash_sessions" },
+            () => void loadSupabaseState()
+          )
+          .on(
+            "postgres_changes",
+            { event: "*", schema: "public", table: "restaurant_tables" },
             () => void loadSupabaseState()
           )
           .subscribe()
@@ -607,9 +638,20 @@ export function StreetChickenProvider({
           .eq("id", orderId);
       }
 
+      // Horodatage local (mode démo). En mode Supabase, un trigger SQL fait
+      // la même chose côté serveur (migration 20261204).
+      const now = new Date().toISOString();
       setOrders((prev) => {
         const next = prev.map((o) =>
-          o.id === orderId ? { ...o, order_status: status } : o
+          o.id === orderId
+            ? {
+                ...o,
+                order_status: status,
+                ready_at: status === "ready" && !o.ready_at ? now : o.ready_at,
+                completed_at:
+                  status === "completed" && !o.completed_at ? now : o.completed_at,
+              }
+            : o
         );
         writeStorage(STORAGE_KEYS.orders, next);
         return next;
@@ -980,6 +1022,182 @@ export function StreetChickenProvider({
     [currentCashSession, getActorName, fetchSessionOrders, broadcastSync]
   );
 
+  // -------------------------------------------------------------------------
+  // Salle & tables
+  // -------------------------------------------------------------------------
+
+  const upsertTable = useCallback(
+    async (table: RestaurantTable) => {
+      const err = validateTable(table, tables);
+      if (err) throw new CaisseError(err);
+      const clean: RestaurantTable = {
+        ...table,
+        label: table.label.trim(),
+        zone: table.zone.trim(),
+      };
+      const supabase = getSupabaseClient();
+      let saved = clean;
+      if (supabase) {
+        const isNew = !tables.some((t) => t.id === clean.id);
+        const payload = {
+          table_number: clean.table_number,
+          label: clean.label,
+          zone: clean.zone,
+          capacity: clean.capacity,
+          is_active: clean.is_active,
+        };
+        const { data, error } = isNew
+          ? await supabase.from("restaurant_tables").insert(payload).select().single()
+          : await supabase
+              .from("restaurant_tables")
+              .update(payload)
+              .eq("id", clean.id)
+              .select()
+              .single();
+        if (error || !data) {
+          throw new CaisseError(`Table refusée : ${error?.message ?? "erreur inconnue"}`);
+        }
+        saved = data as RestaurantTable;
+      }
+      setTables((prev) => {
+        const exists = prev.some((t) => t.id === table.id);
+        const next = (exists
+          ? prev.map((t) => (t.id === table.id ? saved : t))
+          : [...prev, saved]
+        ).sort((a, b) => a.table_number - b.table_number);
+        writeStorage(STORAGE_KEYS.tables, next);
+        return next;
+      });
+      broadcastSync("tables");
+    },
+    [tables, broadcastSync]
+  );
+
+  const deleteTable = useCallback(
+    async (tableId: string) => {
+      const table = tables.find((t) => t.id === tableId);
+      if (!table) return;
+      if (getTableOpenOrders(orders, table.table_number).length > 0) {
+        throw new CaisseError(
+          `La table ${table.table_number} a une addition ouverte : encaissez-la avant de la supprimer.`
+        );
+      }
+      const supabase = getSupabaseClient();
+      if (supabase) {
+        const { error } = await supabase.from("restaurant_tables").delete().eq("id", tableId);
+        if (error) throw new CaisseError(`Suppression refusée : ${error.message}`);
+      }
+      setTables((prev) => {
+        const next = prev.filter((t) => t.id !== tableId);
+        writeStorage(STORAGE_KEYS.tables, next);
+        return next;
+      });
+      broadcastSync("tables");
+    },
+    [tables, orders, broadcastSync]
+  );
+
+  const settleTableBill = useCallback(
+    async (tableNumber: number, tendered: OrderPayment[]) => {
+      const open = getTableOpenOrders(orders, tableNumber);
+      const result = settleTable(open, tendered, currentCashSession);
+      if (!result.ok) throw new CaisseError(result.error);
+      const sessionId = currentCashSession?.id ?? null;
+
+      const supabase = getSupabaseClient();
+      if (supabase) {
+        // Limite connue : pas de transaction (une fonction RPC serait plus sûre).
+        for (const u of result.updates) {
+          const { error } = await supabase
+            .from("orders")
+            .update({
+              payment_status: "paid",
+              payment_method: u.payment_method,
+              cash_session_id: sessionId,
+            })
+            .eq("id", u.orderId)
+            .eq("payment_status", "pending"); // ne jamais encaisser deux fois
+          if (error) throw new CaisseError(`Encaissement refusé : ${error.message}`);
+          const { error: payErr } = await supabase.from("order_payments").insert(
+            u.payments.map((p) => ({
+              order_id: u.orderId,
+              method: p.method,
+              amount_fcfa: p.amount_fcfa,
+              cash_session_id: sessionId,
+            }))
+          );
+          if (payErr) throw new CaisseError(`Paiement non enregistré : ${payErr.message}`);
+        }
+      }
+
+      const byId = new Map(result.updates.map((u) => [u.orderId, u]));
+      setOrders((prev) => {
+        const next = prev.map((o) => {
+          const u = byId.get(o.id);
+          if (!u) return o;
+          return {
+            ...o,
+            payment_status: "paid" as const,
+            payment_method: u.payment_method,
+            payments: u.payments,
+            cash_session_id: sessionId,
+          };
+        });
+        writeStorage(STORAGE_KEYS.orders, next);
+        return next;
+      });
+      broadcastSync("orders");
+      return {
+        settlement: result.settlement,
+        dueFcfa: result.dueFcfa,
+        // Reconstruit hors du setState (qui peut s'exécuter plus tard)
+        orders: open
+          .filter((o) => byId.has(o.id))
+          .map((o) => {
+            const u = byId.get(o.id)!;
+            return {
+              ...o,
+              payment_status: "paid" as const,
+              payment_method: u.payment_method,
+              payments: u.payments,
+              cash_session_id: sessionId,
+            };
+          }),
+      };
+    },
+    [orders, currentCashSession, broadcastSync]
+  );
+
+  // -------------------------------------------------------------------------
+  // Dashboard
+  // -------------------------------------------------------------------------
+
+  const fetchOrdersBetween = useCallback(
+    async (fromIso: string, toIso: string): Promise<Order[]> => {
+      const supabase = getSupabaseClient();
+      if (!supabase) {
+        return orders.filter((o) => o.created_at >= fromIso && o.created_at < toIso);
+      }
+      // PostgREST plafonne à 1000 lignes par requête : on pagine.
+      const PAGE = 1000;
+      const all: Order[] = [];
+      for (let from = 0; ; from += PAGE) {
+        const { data, error } = await supabase
+          .from("orders")
+          .select(ORDER_SELECT)
+          .gte("created_at", fromIso)
+          .lt("created_at", toIso)
+          .order("created_at", { ascending: true })
+          .range(from, from + PAGE - 1);
+        if (error) throw new CaisseError(`Lecture des commandes impossible : ${error.message}`);
+        all.push(...(data as Order[]));
+        if (!data || data.length < PAGE) break;
+      }
+      return all;
+    },
+    [orders]
+  );
+
   const resetDemoData = useCallback(() => {
     setCategories(DEMO_CATEGORIES);
     setProducts(DEMO_PRODUCTS);
@@ -991,6 +1209,8 @@ export function StreetChickenProvider({
     writeStorage(STORAGE_KEYS.videos, DEMO_VIDEOS);
     writeStorage(STORAGE_KEYS.orders, DEMO_ORDERS);
     writeStorage(STORAGE_KEYS.cashSessions, []);
+    setTables(buildDefaultTables());
+    writeStorage(STORAGE_KEYS.tables, buildDefaultTables());
     broadcastSync("reset");
   }, [broadcastSync]);
 
@@ -1038,6 +1258,11 @@ export function StreetChickenProvider({
     placePosOrder,
     fetchSessionOrders,
     closeCashSession,
+    tables,
+    upsertTable,
+    deleteTable,
+    settleTableBill,
+    fetchOrdersBetween,
   };
 
   return (

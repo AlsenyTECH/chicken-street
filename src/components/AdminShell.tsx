@@ -4,7 +4,9 @@ import React, { useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
+  BarChart3,
   Calculator,
+  LayoutGrid,
   ChefHat,
   LogOut,
   RotateCcw,
@@ -211,6 +213,8 @@ export default function AdminShell({
   const navItems = [
     { href: "/admin", label: "Cuisine / KDS", icon: ChefHat },
     { href: "/admin/caisse", label: "Caisse", icon: Calculator },
+    { href: "/admin/tables", label: "Tables", icon: LayoutGrid },
+    { href: "/admin/dashboard", label: "Dashboard", icon: BarChart3 },
     { href: "/admin/livraisons", label: "Livraisons GPS", icon: Truck },
     { href: "/admin/menu", label: "Menu & Médias", icon: UtensilsCrossed },
   ];
