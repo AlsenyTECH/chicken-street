@@ -1,0 +1,759 @@
+"use client";
+
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  CartItem,
+  Category,
+  LandingVideo,
+  Order,
+  OrderStatus,
+  PaymentMethod,
+  PaymentStatus,
+  Product,
+  SelectedOptionMap,
+  ServiceType,
+  StaffRole,
+} from "@/types/street-chicken";
+import {
+  DEMO_CATEGORIES,
+  DEMO_ORDERS,
+  DEMO_PRODUCTS,
+  DEMO_VIDEOS,
+} from "@/lib/demo-data";
+import { getSupabaseClient, isSupabaseConfigured } from "@/lib/supabase";
+import {
+  calculateDakarDeliveryFee,
+  STREET_CHICKEN_COORDS,
+} from "@/lib/utils";
+
+const STORAGE_KEYS = {
+  cart: "street_chicken_cart_v1",
+  products: "street_chicken_products_v1",
+  categories: "street_chicken_categories_v1",
+  videos: "street_chicken_videos_v1",
+  orders: "street_chicken_orders_v1",
+  staffRole: "street_chicken_staff_role_v1",
+  serviceConfig: "street_chicken_service_v1",
+};
+
+export interface ServiceConfig {
+  serviceType: ServiceType;
+  tableNumber: number;
+  pickupTime: string;
+  customerName: string;
+  customerPhone: string;
+  deliveryAddressText: string;
+  deliveryLandmark: string;
+  deliveryLat: number;
+  deliveryLng: number;
+  notes: string;
+}
+
+const DEFAULT_SERVICE_CONFIG: ServiceConfig = {
+  serviceType: "delivery",
+  tableNumber: 1,
+  pickupTime: "Dès que possible (15 min)",
+  customerName: "",
+  customerPhone: "",
+  deliveryAddressText: "Almadies",
+  deliveryLandmark: "",
+  deliveryLat: STREET_CHICKEN_COORDS.lat,
+  deliveryLng: STREET_CHICKEN_COORDS.lng,
+  notes: "",
+};
+
+interface CreateOrderInput {
+  paymentMethod: PaymentMethod;
+  paymentStatus?: PaymentStatus;
+}
+
+interface StreetChickenContextValue {
+  isDemoMode: boolean;
+  isHydrated: boolean;
+  categories: Category[];
+  products: Product[];
+  videos: LandingVideo[];
+  orders: Order[];
+  cart: CartItem[];
+  cartCount: number;
+  cartSubtotal: number;
+  deliveryQuote: { distanceKm: number; feeFcfa: number; zoneLabel: string };
+  cartTotal: number;
+  isCartOpen: boolean;
+  setIsCartOpen: (open: boolean) => void;
+  serviceConfig: ServiceConfig;
+  updateServiceConfig: (patch: Partial<ServiceConfig>) => void;
+  setTableFromUrl: (table: number) => void;
+  addToCart: (
+    product: Product,
+    quantity: number,
+    selectedOptions: SelectedOptionMap
+  ) => void;
+  updateCartItemQuantity: (cartItemId: string, delta: number) => void;
+  removeFromCart: (cartItemId: string) => void;
+  clearCart: () => void;
+  placeOrder: (input: CreateOrderInput) => Promise<Order>;
+  updateOrderStatus: (orderId: string, status: OrderStatus) => Promise<void>;
+  updatePaymentStatus: (orderId: string, status: PaymentStatus) => Promise<void>;
+  getOrderById: (orderId: string) => Order | undefined;
+  upsertProduct: (product: Product) => Promise<void>;
+  deleteProduct: (productId: string) => Promise<void>;
+  toggleProductAvailability: (productId: string) => Promise<void>;
+  upsertVideo: (video: LandingVideo) => Promise<void>;
+  deleteVideo: (videoId: string) => Promise<void>;
+  resetDemoData: () => void;
+  staffRole: StaffRole | null;
+  setStaffRole: (role: StaffRole | null) => void;
+}
+
+const StreetChickenContext = createContext<StreetChickenContextValue | null>(
+  null
+);
+
+function computeUnitPriceAndSummary(
+  product: Product,
+  selectedOptions: SelectedOptionMap
+): { unitPriceFcfa: number; optionsSummary: string[] } {
+  let delta = 0;
+  const summary: string[] = [];
+
+  for (const group of product.options_json) {
+    const chosen = selectedOptions[group.id] || [];
+    for (const label of chosen) {
+      const choice = group.choices.find((c) => c.label === label);
+      if (choice) {
+        delta += choice.price_delta;
+        summary.push(choice.label);
+      }
+    }
+  }
+
+  return {
+    unitPriceFcfa: Math.max(100, product.price_fcfa + delta),
+    optionsSummary: summary,
+  };
+}
+
+function readStorage<T>(key: string, fallback: T): T {
+  if (typeof window === "undefined") return fallback;
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeStorage<T>(key: string, value: T): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Quota exceeded or private mode
+  }
+}
+
+export function StreetChickenProvider({
+  children,
+}: {
+  children: React.ReactNode;
+}) {
+  const isDemoMode = !isSupabaseConfigured();
+  const [isHydrated, setIsHydrated] = useState(false);
+  const [categories, setCategories] = useState<Category[]>(DEMO_CATEGORIES);
+  const [products, setProducts] = useState<Product[]>(DEMO_PRODUCTS);
+  const [videos, setVideos] = useState<LandingVideo[]>(DEMO_VIDEOS);
+  const [orders, setOrders] = useState<Order[]>(DEMO_ORDERS);
+  const [cart, setCart] = useState<CartItem[]>([]);
+  const [serviceConfig, setServiceConfig] = useState<ServiceConfig>(
+    DEFAULT_SERVICE_CONFIG
+  );
+  const [isCartOpen, setIsCartOpen] = useState(false);
+  const [staffRole, setStaffRoleState] = useState<StaffRole | null>(null);
+
+  const channelRef = useRef<BroadcastChannel | null>(null);
+
+  const broadcastSync = useCallback((type: string) => {
+    if (channelRef.current) {
+      channelRef.current.postMessage({ type, ts: Date.now() });
+    }
+  }, []);
+
+  const loadLocalState = useCallback(() => {
+    setCategories(readStorage(STORAGE_KEYS.categories, DEMO_CATEGORIES));
+    setProducts(readStorage(STORAGE_KEYS.products, DEMO_PRODUCTS));
+    setVideos(readStorage(STORAGE_KEYS.videos, DEMO_VIDEOS));
+    setOrders(readStorage(STORAGE_KEYS.orders, DEMO_ORDERS));
+    setCart(readStorage(STORAGE_KEYS.cart, []));
+
+    const storedService = readStorage<Partial<ServiceConfig>>(
+      STORAGE_KEYS.serviceConfig,
+      DEFAULT_SERVICE_CONFIG
+    );
+    setServiceConfig({
+      ...DEFAULT_SERVICE_CONFIG,
+      ...storedService,
+      deliveryLat: Number.isFinite(storedService.deliveryLat)
+        ? (storedService.deliveryLat as number)
+        : DEFAULT_SERVICE_CONFIG.deliveryLat,
+      deliveryLng: Number.isFinite(storedService.deliveryLng)
+        ? (storedService.deliveryLng as number)
+        : DEFAULT_SERVICE_CONFIG.deliveryLng,
+    });
+
+    setStaffRoleState(readStorage<StaffRole | null>(STORAGE_KEYS.staffRole, null));
+  }, []);
+
+  const loadSupabaseState = useCallback(async () => {
+    const supabase = getSupabaseClient();
+    if (!supabase) return;
+
+    const [catRes, prodRes, vidRes, ordRes] = await Promise.all([
+      supabase.from("categories").select("*").order("display_order"),
+      supabase.from("products").select("*").order("name"),
+      supabase.from("landing_videos").select("*").order("display_order"),
+      supabase
+        .from("orders")
+        .select("*, items:order_items(*)")
+        .order("created_at", { ascending: false })
+        .limit(50),
+    ]);
+
+    if (catRes.data?.length) setCategories(catRes.data as Category[]);
+    if (prodRes.data?.length) setProducts(prodRes.data as Product[]);
+    if (vidRes.data?.length) setVideos(vidRes.data as LandingVideo[]);
+    if (ordRes.data) setOrders(ordRes.data as Order[]);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    queueMicrotask(() => {
+      if (!active) return;
+      loadLocalState();
+      if (!isDemoMode) {
+        void loadSupabaseState();
+      }
+      setIsHydrated(true);
+    });
+
+    if (typeof window !== "undefined" && "BroadcastChannel" in window) {
+      const ch = new BroadcastChannel("street-chicken-sync");
+      channelRef.current = ch;
+      ch.onmessage = () => {
+        loadLocalState();
+      };
+    }
+
+    const onStorage = (e: StorageEvent) => {
+      if (e.key && Object.values(STORAGE_KEYS).includes(e.key)) {
+        loadLocalState();
+      }
+    };
+    window.addEventListener("storage", onStorage);
+
+    const supabase = getSupabaseClient();
+    const realtimeSub = supabase
+      ? supabase
+          .channel("street-chicken-realtime")
+          .on(
+            "postgres_changes",
+            { event: "*", schema: "public", table: "orders" },
+            () => void loadSupabaseState()
+          )
+          .on(
+            "postgres_changes",
+            { event: "*", schema: "public", table: "products" },
+            () => void loadSupabaseState()
+          )
+          .on(
+            "postgres_changes",
+            { event: "*", schema: "public", table: "landing_videos" },
+            () => void loadSupabaseState()
+          )
+          .subscribe()
+      : null;
+
+    return () => {
+      active = false;
+      window.removeEventListener("storage", onStorage);
+      channelRef.current?.close();
+      if (realtimeSub && supabase) {
+        void supabase.removeChannel(realtimeSub);
+      }
+    };
+  }, [isDemoMode, loadLocalState, loadSupabaseState]);
+
+  const updateServiceConfig = useCallback((patch: Partial<ServiceConfig>) => {
+    setServiceConfig((prev) => {
+      const next = { ...prev, ...patch };
+      writeStorage(STORAGE_KEYS.serviceConfig, next);
+      return next;
+    });
+  }, []);
+
+  const setTableFromUrl = useCallback((table: number) => {
+    if (!Number.isFinite(table) || table <= 0) return;
+    setServiceConfig((prev) => {
+      if (prev.serviceType === "dine_in" && prev.tableNumber === table) {
+        return prev;
+      }
+      const next: ServiceConfig = {
+        ...prev,
+        serviceType: "dine_in",
+        tableNumber: table,
+      };
+      writeStorage(STORAGE_KEYS.serviceConfig, next);
+      return next;
+    });
+  }, []);
+
+  const addToCart = useCallback(
+    (
+      product: Product,
+      quantity: number,
+      selectedOptions: SelectedOptionMap
+    ) => {
+      const { unitPriceFcfa, optionsSummary } = computeUnitPriceAndSummary(
+        product,
+        selectedOptions
+      );
+      const signature = `${product.id}::${optionsSummary.slice().sort().join("|")}`;
+
+      setCart((prev) => {
+        const existing = prev.find((item) => item.cartItemId === signature);
+        const next = existing
+          ? prev.map((item) =>
+              item.cartItemId === signature
+                ? { ...item, quantity: item.quantity + quantity }
+                : item
+            )
+          : [
+              ...prev,
+              {
+                cartItemId: signature,
+                product,
+                quantity,
+                selectedOptions,
+                unitPriceFcfa,
+                optionsSummary,
+              },
+            ];
+        writeStorage(STORAGE_KEYS.cart, next);
+        return next;
+      });
+    },
+    []
+  );
+
+  const updateCartItemQuantity = useCallback(
+    (cartItemId: string, delta: number) => {
+      setCart((prev) => {
+        const next = prev
+          .map((item) =>
+            item.cartItemId === cartItemId
+              ? { ...item, quantity: item.quantity + delta }
+              : item
+          )
+          .filter((item) => item.quantity > 0);
+        writeStorage(STORAGE_KEYS.cart, next);
+        return next;
+      });
+    },
+    []
+  );
+
+  const removeFromCart = useCallback((cartItemId: string) => {
+    setCart((prev) => {
+      const next = prev.filter((item) => item.cartItemId !== cartItemId);
+      writeStorage(STORAGE_KEYS.cart, next);
+      return next;
+    });
+  }, []);
+
+  const clearCart = useCallback(() => {
+    setCart([]);
+    writeStorage(STORAGE_KEYS.cart, []);
+  }, []);
+
+  const cartCount = useMemo(
+    () => cart.reduce((acc, item) => acc + item.quantity, 0),
+    [cart]
+  );
+
+  const cartSubtotal = useMemo(
+    () =>
+      cart.reduce(
+        (acc, item) => acc + item.unitPriceFcfa * item.quantity,
+        0
+      ),
+    [cart]
+  );
+
+  const deliveryQuote = useMemo(() => {
+    if (serviceConfig.serviceType !== "delivery") {
+      return { distanceKm: 0, feeFcfa: 0, zoneLabel: "Sans frais" };
+    }
+    return calculateDakarDeliveryFee(
+      serviceConfig.deliveryLat,
+      serviceConfig.deliveryLng
+    );
+  }, [
+    serviceConfig.serviceType,
+    serviceConfig.deliveryLat,
+    serviceConfig.deliveryLng,
+  ]);
+
+  const cartTotal = useMemo(
+    () => cartSubtotal + (cart.length > 0 ? deliveryQuote.feeFcfa : 0),
+    [cartSubtotal, cart.length, deliveryQuote.feeFcfa]
+  );
+
+  const placeOrder = useCallback(
+    async ({ paymentMethod, paymentStatus }: CreateOrderInput): Promise<Order> => {
+      const randNum = Math.floor(1100 + Math.random() * 8800);
+      const orderNumber = `STC-${randNum}`;
+      const orderId = orderNumber.toLowerCase();
+      const fee =
+        serviceConfig.serviceType === "delivery" ? deliveryQuote.feeFcfa : 0;
+      const totalFcfa = cartSubtotal + fee;
+
+      const newOrder: Order = {
+        id: orderId,
+        order_number: orderNumber,
+        service_type: serviceConfig.serviceType,
+        table_number:
+          serviceConfig.serviceType === "dine_in"
+            ? serviceConfig.tableNumber
+            : null,
+        pickup_time:
+          serviceConfig.serviceType === "takeaway"
+            ? serviceConfig.pickupTime
+            : null,
+        customer_name:
+          serviceConfig.customerName.trim() ||
+          (serviceConfig.serviceType === "dine_in"
+            ? `Table ${serviceConfig.tableNumber}`
+            : serviceConfig.serviceType === "takeaway"
+            ? "Client Comptoir"
+            : "Client Chicken Street"),
+        customer_phone:
+          serviceConfig.serviceType === "delivery"
+            ? serviceConfig.customerPhone.trim()
+            : serviceConfig.customerPhone.trim() || "",
+        delivery_address_text:
+          serviceConfig.serviceType === "delivery"
+            ? serviceConfig.deliveryAddressText || "Dakar"
+            : null,
+        delivery_landmark:
+          serviceConfig.serviceType === "delivery"
+            ? serviceConfig.deliveryLandmark || null
+            : null,
+        delivery_lat:
+          serviceConfig.serviceType === "delivery"
+            ? serviceConfig.deliveryLat
+            : null,
+        delivery_lng:
+          serviceConfig.serviceType === "delivery"
+            ? serviceConfig.deliveryLng
+            : null,
+        delivery_fee_fcfa: fee,
+        payment_method: paymentMethod,
+        payment_status:
+          paymentStatus || (paymentMethod === "cash" ? "pending" : "paid"),
+        order_status: "pending",
+        notes: serviceConfig.notes || null,
+        total_fcfa: totalFcfa,
+        created_at: new Date().toISOString(),
+        items: cart.map((c, idx) => ({
+          id: `${orderId}-item-${idx + 1}`,
+          order_id: orderId,
+          product_id: c.product.id,
+          product_name: c.product.name,
+          quantity: c.quantity,
+          unit_price_fcfa: c.unitPriceFcfa,
+          selected_options: c.optionsSummary,
+        })),
+      };
+
+      const supabase = getSupabaseClient();
+      if (supabase) {
+        const { data: insertedOrder, error } = await supabase
+          .from("orders")
+          .insert({
+            order_number: newOrder.order_number,
+            service_type: newOrder.service_type,
+            table_number: newOrder.table_number,
+            pickup_time: newOrder.pickup_time,
+            customer_name: newOrder.customer_name,
+            customer_phone: newOrder.customer_phone,
+            delivery_address_text: newOrder.delivery_address_text,
+            delivery_landmark: newOrder.delivery_landmark,
+            delivery_lat: newOrder.delivery_lat,
+            delivery_lng: newOrder.delivery_lng,
+            delivery_fee_fcfa: newOrder.delivery_fee_fcfa,
+            payment_method: newOrder.payment_method,
+            payment_status: newOrder.payment_status,
+            order_status: newOrder.order_status,
+            notes: newOrder.notes,
+            total_fcfa: newOrder.total_fcfa,
+          })
+          .select()
+          .single();
+
+        if (!error && insertedOrder) {
+          newOrder.id = insertedOrder.id;
+          await supabase.from("order_items").insert(
+            newOrder.items.map((it) => ({
+              order_id: insertedOrder.id,
+              product_id: it.product_id,
+              product_name: it.product_name,
+              quantity: it.quantity,
+              unit_price_fcfa: it.unit_price_fcfa,
+              selected_options: it.selected_options,
+            }))
+          );
+        }
+      }
+
+      setOrders((prev) => {
+        const next = [newOrder, ...prev];
+        writeStorage(STORAGE_KEYS.orders, next);
+        return next;
+      });
+      broadcastSync("orders");
+      clearCart();
+      return newOrder;
+    },
+    [
+      cart,
+      cartSubtotal,
+      clearCart,
+      deliveryQuote.feeFcfa,
+      serviceConfig,
+      broadcastSync,
+    ]
+  );
+
+  const updateOrderStatus = useCallback(
+    async (orderId: string, status: OrderStatus) => {
+      const supabase = getSupabaseClient();
+      if (supabase) {
+        await supabase
+          .from("orders")
+          .update({ order_status: status })
+          .eq("id", orderId);
+      }
+
+      setOrders((prev) => {
+        const next = prev.map((o) =>
+          o.id === orderId ? { ...o, order_status: status } : o
+        );
+        writeStorage(STORAGE_KEYS.orders, next);
+        return next;
+      });
+      broadcastSync("orders");
+    },
+    [broadcastSync]
+  );
+
+  const updatePaymentStatus = useCallback(
+    async (orderId: string, status: PaymentStatus) => {
+      const supabase = getSupabaseClient();
+      if (supabase) {
+        await supabase
+          .from("orders")
+          .update({ payment_status: status })
+          .eq("id", orderId);
+      }
+
+      setOrders((prev) => {
+        const next = prev.map((o) =>
+          o.id === orderId ? { ...o, payment_status: status } : o
+        );
+        writeStorage(STORAGE_KEYS.orders, next);
+        return next;
+      });
+      broadcastSync("orders");
+    },
+    [broadcastSync]
+  );
+
+  const getOrderById = useCallback(
+    (orderId: string) =>
+      orders.find(
+        (o) =>
+          o.id.toLowerCase() === orderId.toLowerCase() ||
+          o.order_number.toLowerCase() === orderId.toLowerCase()
+      ),
+    [orders]
+  );
+
+  const upsertProduct = useCallback(
+    async (product: Product) => {
+      const supabase = getSupabaseClient();
+      if (supabase) {
+        await supabase.from("products").upsert(product);
+      }
+      setProducts((prev) => {
+        const exists = prev.some((p) => p.id === product.id);
+        const next = exists
+          ? prev.map((p) => (p.id === product.id ? product : p))
+          : [product, ...prev];
+        writeStorage(STORAGE_KEYS.products, next);
+        return next;
+      });
+      broadcastSync("products");
+    },
+    [broadcastSync]
+  );
+
+  const deleteProduct = useCallback(
+    async (productId: string) => {
+      const supabase = getSupabaseClient();
+      if (supabase) {
+        await supabase.from("products").delete().eq("id", productId);
+      }
+      setProducts((prev) => {
+        const next = prev.filter((p) => p.id !== productId);
+        writeStorage(STORAGE_KEYS.products, next);
+        return next;
+      });
+      broadcastSync("products");
+    },
+    [broadcastSync]
+  );
+
+  const toggleProductAvailability = useCallback(
+    async (productId: string) => {
+      setProducts((prev) => {
+        const next = prev.map((p) =>
+          p.id === productId ? { ...p, is_available: !p.is_available } : p
+        );
+        writeStorage(STORAGE_KEYS.products, next);
+        const target = next.find((p) => p.id === productId);
+        const supabase = getSupabaseClient();
+        if (supabase && target) {
+          void supabase
+            .from("products")
+            .update({ is_available: target.is_available })
+            .eq("id", productId);
+        }
+        return next;
+      });
+      broadcastSync("products");
+    },
+    [broadcastSync]
+  );
+
+  const upsertVideo = useCallback(
+    async (video: LandingVideo) => {
+      const supabase = getSupabaseClient();
+      if (supabase) {
+        await supabase.from("landing_videos").upsert(video);
+      }
+      setVideos((prev) => {
+        const exists = prev.some((v) => v.id === video.id);
+        const next = exists
+          ? prev.map((v) => (v.id === video.id ? video : v))
+          : [...prev, video];
+        writeStorage(STORAGE_KEYS.videos, next);
+        return next;
+      });
+      broadcastSync("videos");
+    },
+    [broadcastSync]
+  );
+
+  const deleteVideo = useCallback(
+    async (videoId: string) => {
+      const supabase = getSupabaseClient();
+      if (supabase) {
+        await supabase.from("landing_videos").delete().eq("id", videoId);
+      }
+      setVideos((prev) => {
+        const next = prev.filter((v) => v.id !== videoId);
+        writeStorage(STORAGE_KEYS.videos, next);
+        return next;
+      });
+      broadcastSync("videos");
+    },
+    [broadcastSync]
+  );
+
+  const resetDemoData = useCallback(() => {
+    setCategories(DEMO_CATEGORIES);
+    setProducts(DEMO_PRODUCTS);
+    setVideos(DEMO_VIDEOS);
+    setOrders(DEMO_ORDERS);
+    writeStorage(STORAGE_KEYS.categories, DEMO_CATEGORIES);
+    writeStorage(STORAGE_KEYS.products, DEMO_PRODUCTS);
+    writeStorage(STORAGE_KEYS.videos, DEMO_VIDEOS);
+    writeStorage(STORAGE_KEYS.orders, DEMO_ORDERS);
+    broadcastSync("reset");
+  }, [broadcastSync]);
+
+  const setStaffRole = useCallback((role: StaffRole | null) => {
+    setStaffRoleState(role);
+    writeStorage(STORAGE_KEYS.staffRole, role);
+  }, []);
+
+  const value: StreetChickenContextValue = {
+    isDemoMode,
+    isHydrated,
+    categories,
+    products,
+    videos,
+    orders,
+    cart,
+    cartCount,
+    cartSubtotal,
+    deliveryQuote,
+    cartTotal,
+    isCartOpen,
+    setIsCartOpen,
+    serviceConfig,
+    updateServiceConfig,
+    setTableFromUrl,
+    addToCart,
+    updateCartItemQuantity,
+    removeFromCart,
+    clearCart,
+    placeOrder,
+    updateOrderStatus,
+    updatePaymentStatus,
+    getOrderById,
+    upsertProduct,
+    deleteProduct,
+    toggleProductAvailability,
+    upsertVideo,
+    deleteVideo,
+    resetDemoData,
+    staffRole,
+    setStaffRole,
+  };
+
+  return (
+    <StreetChickenContext.Provider value={value}>
+      {children}
+    </StreetChickenContext.Provider>
+  );
+}
+
+export function useStreetChickenStore(): StreetChickenContextValue {
+  const ctx = useContext(StreetChickenContext);
+  if (!ctx) {
+    throw new Error(
+      "useStreetChickenStore must be used within StreetChickenProvider"
+    );
+  }
+  return ctx;
+}
