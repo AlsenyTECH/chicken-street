@@ -148,7 +148,7 @@ const StreetChickenContext = createContext<StreetChickenContextValue | null>(
   null
 );
 
-function computeUnitPriceAndSummary(
+export function computeUnitPriceAndSummary(
   product: Product,
   selectedOptions: SelectedOptionMap
 ): { unitPriceFcfa: number; optionsSummary: string[] } {

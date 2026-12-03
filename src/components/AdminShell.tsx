@@ -4,6 +4,7 @@ import React, { useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
+  Calculator,
   ChefHat,
   LogOut,
   RotateCcw,
@@ -101,7 +102,7 @@ export default function AdminShell({
                         Gérant / Admin Complet
                       </strong>
                       <span className="text-xs text-zinc-400">
-                        Accès KDS, Livraisons &amp; Menu/Médias
+                        Accès KDS, Caisse, Livraisons &amp; Menu/Médias
                       </span>
                     </span>
                   </span>
@@ -122,7 +123,7 @@ export default function AdminShell({
                         Équipe Cuisine / Caisse
                       </strong>
                       <span className="text-xs text-zinc-400">
-                        Écran KDS temps réel avec alertes sonores
+                        KDS temps réel &amp; caisse comptoir
                       </span>
                     </span>
                   </span>
@@ -209,6 +210,7 @@ export default function AdminShell({
 
   const navItems = [
     { href: "/admin", label: "Cuisine / KDS", icon: ChefHat },
+    { href: "/admin/caisse", label: "Caisse", icon: Calculator },
     { href: "/admin/livraisons", label: "Livraisons GPS", icon: Truck },
     { href: "/admin/menu", label: "Menu & Médias", icon: UtensilsCrossed },
   ];

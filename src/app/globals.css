@@ -67,3 +67,45 @@ dialog::backdrop {
   background: #141414;
   font-family: inherit;
 }
+
+/* ==========================================================================
+   Impression caisse : imprimante thermique 80 mm
+   Le contenu à imprimer est rendu dans .print-root (portail sur <body>).
+   À l'impression, on masque tout le reste de la page.
+   ========================================================================== */
+.print-root {
+  display: none;
+}
+
+@media print {
+  @page {
+    size: 80mm auto;
+    margin: 0;
+  }
+
+  body {
+    background: #fff !important;
+  }
+
+  body > *:not(.print-root) {
+    display: none !important;
+  }
+
+  .print-root {
+    display: block;
+    width: 80mm;
+    padding: 3mm 4mm;
+    color: #000;
+    background: #fff;
+    font-family: ui-monospace, "Courier New", monospace;
+    font-size: 11px;
+    line-height: 1.35;
+    /* Imprime le fond noir des notes cuisine (sinon blanc sur blanc) */
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .print-break {
+    break-after: page;
+  }
+}

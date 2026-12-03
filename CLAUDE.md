@@ -13,7 +13,7 @@ Statut : projet secondaire, avancé en sessions ponctuelles (hors priorités Mat
 - Carte : leaflet + react-leaflet.
 - Données : **deux modes**, choisis automatiquement dans `src/lib/supabase.ts` :
   - **Mode Démo Local** (sans clés) : `localStorage` + `BroadcastChannel` pour synchroniser les onglets ;
-  - **Mode Supabase** (clés dans `.env.local`) : PostgreSQL, Auth, Realtime. Schéma : `supabase/schema.sql`.
+  - **Mode Supabase** (clés dans `.env.local`) : PostgreSQL, Auth, Realtime. Schéma : `supabase/schema.sql`, puis les migrations de `supabase/migrations/` dans l'ordre (ré-exécutables).
 - Next 16 diffère de Next 14 : lire `node_modules/next/dist/docs/` avant d'écrire du code (voir `AGENTS.md`).
 
 ## Commandes
@@ -29,6 +29,11 @@ Statut : projet secondaire, avancé en sessions ponctuelles (hors priorités Mat
 - `src/lib/caisse.ts` : calculs purs de la caisse (remises, paiement mixte, Z de caisse), testés dans `caisse.test.ts`.
 - `src/types/street-chicken.ts` : types partagés.
 - `src/components/AdminShell.tsx` : connexion staff + navigation admin.
+- `src/app/admin/caisse/page.tsx` + `src/components/caisse/` : caisse comptoir.
+  - `PosTerminal` (grille, ticket, remise), `PosOptionsModal`, `PaymentModal` (paiement mixte) ;
+  - `CashSessionPanels` (ouverture, Z, historique) ;
+  - `PrintTickets` + `usePrintJob` : impression 80 mm via un portail `.print-root` sur `<body>` ; le CSS `@media print` de `globals.css` masque le reste.
+- Notes cuisine : stockées dans `order_items.selected_options` avec le préfixe `Note : ` (pas de colonne dédiée).
 
 ## Conventions
 - Interface en français, montants en FCFA entiers.
@@ -37,7 +42,15 @@ Statut : projet secondaire, avancé en sessions ponctuelles (hors priorités Mat
 
 ## État d'avancement
 - [x] Socle (SPEC.md) : landing, menu, commande, suivi, KDS, livreurs, menu admin.
-- [ ] Lot 1 : Caisse POS + Z de caisse (`/admin/caisse`), Dashboard, Tables + QR codes.
+- [ ] Lot 1
+  - [x] Caisse POS + Z de caisse (`/admin/caisse`), vérifiée en mode démo dans un navigateur (03/12/2026).
+  - [ ] Mode Supabase de la caisse : migration `20261203_caisse_pos.sql` écrite, **pas encore testée sur une vraie base**.
+  - [ ] Dashboard (`/admin/dashboard`).
+  - [ ] Tables + QR codes (`/admin/tables`).
+- Limites connues de la caisse :
+  - en mode Supabase, commande + lignes + paiements = 3 insertions hors transaction (à passer en fonction RPC) ;
+  - rôle `caissier` absent (Lot 2) : caisse ouverte à `admin` et `cuisine` ;
+  - une commande appartient au Z selon sa date de création, pas sa date d'encaissement : une livraison soldée le lendemain n'apparaît pas dans le Z du lendemain.
 - [ ] Lot 2 : Stocks, Livreurs avancé, RBAC + audit.
 - [ ] Lot 3 : Réseaux sociaux, Promos / Fidélité, `/mon-compte`.
 - [ ] Lot 4 : Wave / Orange Money / WhatsApp API.
