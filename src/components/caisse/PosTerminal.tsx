@@ -1,8 +1,11 @@
 "use client";
 
 import React, { useMemo, useState } from "react";
+import Link from "next/link";
 import {
   CheckCircle2,
+  ChefHat,
+  LayoutGrid,
   Minus,
   Percent,
   Plus,
@@ -35,14 +38,24 @@ function normalize(s: string): string {
   return s.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
 }
 
-export default function PosTerminal({ onPrint }: { onPrint: (job: PrintJob) => void }) {
+export default function PosTerminal({
+  onPrint,
+  initialTableNumber = null,
+}: {
+  onPrint: (job: PrintJob) => void;
+  /** Ouvre la caisse en « Sur place » sur cette table (lien depuis /admin/tables). */
+  initialTableNumber?: number | null;
+}) {
   const { categories, products, placePosOrder } = useStreetChickenStore();
 
   const [categoryId, setCategoryId] = useState("all");
   const [search, setSearch] = useState("");
   const [lines, setLines] = useState<PosLine[]>([]);
-  const [serviceType, setServiceType] = useState<"takeaway" | "dine_in">("takeaway");
-  const [tableNumber, setTableNumber] = useState(1);
+  // Valeurs initiales seulement : la page remonte le composant (key) quand la table change
+  const [serviceType, setServiceType] = useState<"takeaway" | "dine_in">(
+    initialTableNumber ? "dine_in" : "takeaway"
+  );
+  const [tableNumber, setTableNumber] = useState(initialTableNumber ?? 1);
   const [customerName, setCustomerName] = useState("");
   const [orderNote, setOrderNote] = useState("");
   const [discount, setDiscount] = useState<Discount | null>(null);
@@ -50,7 +63,14 @@ export default function PosTerminal({ onPrint }: { onPrint: (job: PrintJob) => v
   const [optionsProduct, setOptionsProduct] = useState<Product | null>(null);
   const [editingNoteFor, setEditingNoteFor] = useState<string | null>(null);
   const [showPayment, setShowPayment] = useState(false);
-  const [lastSale, setLastSale] = useState<{ order: Order; settlement: PaymentSettlement } | null>(null);
+  const [lastSale, setLastSale] = useState<{
+    order: Order;
+    settlement: PaymentSettlement;
+    /** true : addition ouverte, rien n'a été encaissé. */
+    deferred: boolean;
+  } | null>(null);
+  const [sendingOpenTab, setSendingOpenTab] = useState(false);
+  const [openTabError, setOpenTabError] = useState<string | null>(null);
 
   const totals = useMemo(() => computeTicketTotals(lines, discount), [lines, discount]);
 
@@ -121,12 +141,40 @@ export default function PosTerminal({ onPrint }: { onPrint: (job: PrintJob) => v
         tendered,
         notes: orderNote,
       });
-      setLastSale(sale);
+      setLastSale({ ...sale, deferred: false });
       setShowPayment(false);
       resetTicket();
       return null;
     } catch (e) {
       return e instanceof CaisseError ? e.message : "Erreur inattendue, réessayez.";
+    }
+  };
+
+  /**
+   * Addition ouverte : la commande part en cuisine sans passer par l'écran de
+   * paiement. Elle sera encaissée avec le reste de la table (/admin/tables).
+   */
+  const handleSendOpenTab = async () => {
+    setSendingOpenTab(true);
+    setOpenTabError(null);
+    try {
+      const sale = await placePosOrder({
+        lines,
+        serviceType: "dine_in",
+        tableNumber,
+        customerName,
+        customerPhone: "",
+        discount,
+        tendered: [],
+        notes: orderNote,
+        deferPayment: true,
+      });
+      setLastSale({ ...sale, deferred: true });
+      resetTicket();
+    } catch (e) {
+      setOpenTabError(e instanceof CaisseError ? e.message : "Erreur inattendue, réessayez.");
+    } finally {
+      setSendingOpenTab(false);
     }
   };
 
@@ -323,6 +371,21 @@ export default function PosTerminal({ onPrint }: { onPrint: (job: PrintJob) => v
           </div>
         </div>
 
+        {serviceType === "dine_in" && (
+          <button
+            type="button"
+            disabled={lines.length === 0 || sendingOpenTab}
+            onClick={handleSendOpenTab}
+            className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-xl border border-amber-400/40 bg-amber-400/10 py-3 text-sm font-extrabold text-amber-200 hover:bg-amber-400/20 disabled:opacity-40"
+          >
+            <ChefHat className="h-4 w-4" />
+            {sendingOpenTab ? "Envoi…" : "Envoyer en cuisine (addition ouverte)"}
+          </button>
+        )}
+        {openTabError && serviceType === "dine_in" && (
+          <p className="mt-2 text-xs font-semibold text-red-400">{openTabError}</p>
+        )}
+
         <div className="mt-3 grid grid-cols-[auto_auto_1fr] gap-2">
           <button
             type="button"
@@ -374,6 +437,7 @@ export default function PosTerminal({ onPrint }: { onPrint: (job: PrintJob) => v
         <SaleDoneModal
           order={lastSale.order}
           settlement={lastSale.settlement}
+          deferred={lastSale.deferred}
           onPrint={onPrint}
           onClose={() => setLastSale(null)}
         />
@@ -453,11 +517,13 @@ function DiscountForm({
 function SaleDoneModal({
   order,
   settlement,
+  deferred,
   onPrint,
   onClose,
 }: {
   order: Order;
   settlement: PaymentSettlement;
+  deferred: boolean;
   onPrint: (job: PrintJob) => void;
   onClose: () => void;
 }) {
@@ -473,19 +539,29 @@ function SaleDoneModal({
       <div className="w-full max-w-md rounded-3xl border border-emerald-500/30 bg-[#141416] p-6 text-center">
         <CheckCircle2 className="mx-auto h-12 w-12 text-emerald-400" />
         <h2 className="mt-2 text-xl font-extrabold text-white">Commande {order.order_number} envoyée en cuisine</h2>
-        <p className="text-sm text-zinc-400">{formatFCFA(order.total_fcfa)} encaissés</p>
-        {settlement.changeFcfa > 0 && (
+        {deferred ? (
+          <p className="mt-1 text-sm text-zinc-400">
+            Table {order.table_number} · addition ouverte :{" "}
+            <span className="font-bold text-amber-300">{formatFCFA(order.total_fcfa)}</span> à régler
+            plus tard
+          </p>
+        ) : (
+          <p className="text-sm text-zinc-400">{formatFCFA(order.total_fcfa)} encaissés</p>
+        )}
+        {!deferred && settlement.changeFcfa > 0 && (
           <p className="mt-4 rounded-2xl bg-emerald-500/15 py-3 text-2xl font-black text-emerald-300">
             Rendre {formatFCFA(settlement.changeFcfa)}
           </p>
         )}
-        <div className="mt-5 grid grid-cols-3 gap-2">
-          {(
-            [
-              ["client", "Ticket client"],
-              ["kitchen", "Bon cuisine"],
-              ["both", "Les deux"],
-            ] as const
+        {/* Addition ouverte : pas de ticket client (rien n'est payé), seulement le bon cuisine */}
+        <div className={`mt-5 grid gap-2 ${deferred ? "grid-cols-1" : "grid-cols-3"}`}>
+          {(deferred
+            ? ([["kitchen", "Imprimer le bon cuisine"]] as const)
+            : ([
+                ["client", "Ticket client"],
+                ["kitchen", "Bon cuisine"],
+                ["both", "Les deux"],
+              ] as const)
           ).map(([kind, label]) => (
             <button
               key={kind}
@@ -498,6 +574,14 @@ function SaleDoneModal({
             </button>
           ))}
         </div>
+        {deferred && (
+          <Link
+            href="/admin/tables"
+            className="mt-2 inline-flex w-full items-center justify-center gap-2 rounded-xl border border-white/15 bg-white/5 py-3 text-xs font-bold text-zinc-200 hover:border-white/30"
+          >
+            <LayoutGrid className="h-4 w-4" /> Voir le plan de salle
+          </Link>
+        )}
         <button
           type="button"
           onClick={onClose}

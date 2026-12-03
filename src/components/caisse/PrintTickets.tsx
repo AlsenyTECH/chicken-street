@@ -3,7 +3,8 @@
 import React, { useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { CashSession, Order } from "@/types/street-chicken";
-import { KITCHEN_NOTE_PREFIX, ZReport } from "@/lib/caisse";
+import { KITCHEN_NOTE_PREFIX, PaymentSettlement, ZReport } from "@/lib/caisse";
+import { summarizeTableBill } from "@/lib/tables";
 import {
   formatFCFA,
   getPaymentMethodLabel,
@@ -17,11 +18,22 @@ const noopSubscribe = () => () => {};
  * Le CSS d'impression (globals.css) masque tout le reste de la page.
  * useSyncExternalStore renvoie false côté serveur et true dans le navigateur :
  * le portail n'est créé qu'après l'hydratation.
+ * format "a4" : planche imprimée sur une page A4 (page CSS nommée, voir
+ * globals.css) au lieu du rouleau 80 mm des tickets.
  */
-export function PrintPortal({ children }: { children: React.ReactNode }) {
+export function PrintPortal({
+  children,
+  format = "ticket",
+}: {
+  children: React.ReactNode;
+  format?: "ticket" | "a4";
+}) {
   const isClient = useSyncExternalStore(noopSubscribe, () => true, () => false);
   if (!isClient) return null;
-  return createPortal(<div className="print-root">{children}</div>, document.body);
+  return createPortal(
+    <div className={format === "a4" ? "print-root print-a4" : "print-root"}>{children}</div>,
+    document.body
+  );
 }
 
 function formatDateTime(iso: string): string {
@@ -51,6 +63,24 @@ function Row({ left, right, bold }: { left: string; right: string; bold?: boolea
   );
 }
 
+/** En-tête commun du ticket client et de l'addition de table. */
+function ShopHeader() {
+  return (
+    <div style={{ textAlign: "center" }}>
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img
+        src="/images/chicken-street-logo.jpg"
+        alt=""
+        style={{ width: 48, height: 48, borderRadius: "50%", margin: "0 auto 4px", filter: "grayscale(1)" }}
+      />
+      <div style={{ fontSize: 15, fontWeight: 800 }}>CHICKEN STREET®</div>
+      <div>Naan &amp; Fried Chicken</div>
+      <div style={{ fontSize: 10 }}>{STREET_CHICKEN_COORDS.address}</div>
+      <div style={{ fontSize: 10 }}>{STREET_CHICKEN_COORDS.phone}</div>
+    </div>
+  );
+}
+
 // ---------------------------------------------------------------------------
 
 export function ClientReceipt({
@@ -65,18 +95,7 @@ export function ClientReceipt({
   const subtotal = order.items.reduce((s, it) => s + it.quantity * it.unit_price_fcfa, 0);
   return (
     <div>
-      <div style={{ textAlign: "center" }}>
-        {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img
-          src="/images/chicken-street-logo.jpg"
-          alt=""
-          style={{ width: 48, height: 48, borderRadius: "50%", margin: "0 auto 4px", filter: "grayscale(1)" }}
-        />
-        <div style={{ fontSize: 15, fontWeight: 800 }}>CHICKEN STREET®</div>
-        <div>Naan &amp; Fried Chicken</div>
-        <div style={{ fontSize: 10 }}>{STREET_CHICKEN_COORDS.address}</div>
-        <div style={{ fontSize: 10 }}>{STREET_CHICKEN_COORDS.phone}</div>
-      </div>
+      <ShopHeader />
       <Rule />
       <Row left={`Commande ${order.order_number}`} right={formatDateTime(order.created_at)} bold />
       <div>{serviceLabel(order)}</div>
@@ -229,6 +248,133 @@ export function ZTicket({ session, report }: { session: CashSession; report: ZRe
       )}
       <Rule />
       <div style={{ marginTop: 18 }}>Signature :</div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+
+/**
+ * Addition récapitulative d'une table, imprimée après l'encaissement :
+ * toutes les lignes des commandes réglées (regroupées), total et paiements.
+ */
+export function TableBillReceipt({
+  tableNumber,
+  orders,
+  settlement,
+}: {
+  tableNumber: number;
+  orders: Order[];
+  settlement: PaymentSettlement;
+}) {
+  const bill = summarizeTableBill(orders);
+  return (
+    <div>
+      <ShopHeader />
+      <Rule />
+      <div style={{ textAlign: "center", fontSize: 14, fontWeight: 800 }}>ADDITION · TABLE {tableNumber}</div>
+      <div style={{ textAlign: "center" }}>{formatDateTime(new Date().toISOString())}</div>
+      <div style={{ fontSize: 10 }}>Commandes : {bill.orderNumbers.join(", ")}</div>
+      <Rule />
+      {bill.lines.map((l) => (
+        <div key={l.key} style={{ marginBottom: 3 }}>
+          <Row left={`${l.quantity} x ${l.name}`} right={formatFCFA(l.totalFcfa)} />
+          {l.options.map((o) => (
+            <div key={o} style={{ paddingLeft: 10, fontSize: 10 }}>
+              + {o}
+            </div>
+          ))}
+        </div>
+      ))}
+      <Rule />
+      <Row left="Sous-total" right={formatFCFA(bill.itemsSubtotalFcfa)} />
+      {bill.discountFcfa > 0 && <Row left="Remises" right={`- ${formatFCFA(bill.discountFcfa)}`} />}
+      <div style={{ fontSize: 14, marginTop: 2 }}>
+        <Row left="TOTAL TTC" right={formatFCFA(bill.totalFcfa)} bold />
+      </div>
+      <Rule />
+      {/* Encaissements de cette addition (espèces nettes de la monnaie rendue) */}
+      {settlement.recordedPayments.map((p) => (
+        <Row key={p.method} left={getPaymentMethodLabel(p.method)} right={formatFCFA(p.amount_fcfa)} />
+      ))}
+      {settlement.changeFcfa > 0 && (
+        <>
+          <Row left="Remis par le client" right={formatFCFA(settlement.tenderedFcfa)} />
+          <Row left="Monnaie rendue" right={formatFCFA(settlement.changeFcfa)} bold />
+        </>
+      )}
+      <Rule />
+      <div style={{ textAlign: "center", fontWeight: 700 }}>La Street C&apos;est Chic</div>
+      <div style={{ textAlign: "center", fontSize: 10 }}>Merci et à très vite !</div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+
+export interface QrCardData {
+  tableNumber: number;
+  label: string;
+  zone: string;
+  /** Image du QR code (data URL SVG) générée avec la lib qrcode. */
+  qrSrc: string;
+}
+
+/**
+ * Planche A4 de cartes QR à découper (3 x 3 par page).
+ * Dimensions en mm : la grille tient dans A4 moins 10 mm de marge
+ * (190 x 277 mm). break-inside: avoid empêche une carte d'être coupée
+ * entre deux pages.
+ */
+export function QrSheet({ cards }: { cards: QrCardData[] }) {
+  return (
+    <div
+      style={{
+        display: "grid",
+        gridTemplateColumns: "repeat(3, 60mm)",
+        gridAutoRows: "88mm",
+        gap: "4mm 5mm",
+        justifyContent: "center",
+      }}
+    >
+      {cards.map((c) => (
+        <div
+          key={c.tableNumber}
+          style={{
+            breakInside: "avoid",
+            border: "1px dashed #999",
+            borderRadius: "3mm",
+            padding: "4mm",
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            justifyContent: "space-between",
+            textAlign: "center",
+            color: "#000",
+            fontFamily: "var(--font-syne), system-ui, sans-serif",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: "2mm" }}>
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src="/images/chicken-street-logo.jpg"
+              alt=""
+              style={{ width: "10mm", height: "10mm", borderRadius: "50%", objectFit: "cover" }}
+            />
+            <span style={{ fontSize: "11pt", fontWeight: 800, letterSpacing: "0.03em" }}>CHICKEN STREET®</span>
+          </div>
+          <div>
+            <div style={{ fontSize: "22pt", fontWeight: 900, lineHeight: 1.1 }}>Table {c.tableNumber}</div>
+            {c.label !== `Table ${c.tableNumber}` && (
+              <div style={{ fontSize: "10pt", fontWeight: 700 }}>{c.label}</div>
+            )}
+            <div style={{ fontSize: "8pt", color: "#444" }}>{c.zone}</div>
+          </div>
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src={c.qrSrc} alt={`QR code table ${c.tableNumber}`} style={{ width: "40mm", height: "40mm" }} />
+          <div style={{ fontSize: "10pt", fontWeight: 700 }}>Scannez pour commander</div>
+        </div>
+      ))}
     </div>
   );
 }

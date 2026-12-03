@@ -108,4 +108,20 @@ dialog::backdrop {
   .print-break {
     break-after: page;
   }
+
+  /* Planche A4 (QR codes des tables) : page CSS nommée « a4 ».
+     Seul le conteneur .print-a4 l'utilise (propriété page) ; les tickets
+     gardent la page par défaut 80 mm définie plus haut. */
+  @page a4 {
+    size: A4 portrait;
+    margin: 10mm;
+  }
+
+  .print-root.print-a4 {
+    page: a4;
+    width: auto;
+    padding: 0;
+    font-family: system-ui, sans-serif;
+    font-size: 12px;
+  }
 }
