@@ -21,10 +21,12 @@ Statut : projet secondaire, avancé en sessions ponctuelles (hors priorités Mat
 - `npm run build` : build de production.
 - `npm run lint` : ESLint.
 - `npx tsc --noEmit` : vérification des types.
+- `npm test` : tests Vitest (`src/**/*.test.ts`). Sous Windows, lancer depuis `C:\Users\...` (C majuscule) : avec `c:\` minuscule, Vitest se charge deux fois et plante sur `describe` (« reading config »).
 
 ## Organisation
 - `src/lib/store.tsx` : contexte React unique (état, actions, persistance démo / Supabase).
 - `src/lib/demo-data.ts` : données de démo. `src/lib/utils.ts` : formatage FCFA, frais de livraison Dakar.
+- `src/lib/caisse.ts` : calculs purs de la caisse (remises, paiement mixte, Z de caisse), testés dans `caisse.test.ts`.
 - `src/types/street-chicken.ts` : types partagés.
 - `src/components/AdminShell.tsx` : connexion staff + navigation admin.
 
@@ -39,3 +41,7 @@ Statut : projet secondaire, avancé en sessions ponctuelles (hors priorités Mat
 - [ ] Lot 2 : Stocks, Livreurs avancé, RBAC + audit.
 - [ ] Lot 3 : Réseaux sociaux, Promos / Fidélité, `/mon-compte`.
 - [ ] Lot 4 : Wave / Orange Money / WhatsApp API.
+
+## Sécurité : à corriger avant toute mise en ligne avec de vrais clients
+- `orders` / `order_items` sont lisibles par tous (`USING (true)`) : n'importe qui avec la clé publique liste noms, téléphones et GPS. Remplacer par une fonction RPC qui renvoie une seule commande par identifiant.
+- Le total est calculé par le navigateur et inséré tel quel : le recalculer côté serveur (trigger sur `order_items` + prix de `products`), sinon le Z de caisse peut être faussé.

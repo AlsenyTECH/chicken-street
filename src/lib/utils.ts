@@ -111,6 +111,8 @@ export function getPaymentMethodLabel(method: Order["payment_method"]): string {
       return "Wave Mobile Money";
     case "orange_money":
       return "Orange Money";
+    case "mixed":
+      return "Paiement mixte";
   }
 }
 
