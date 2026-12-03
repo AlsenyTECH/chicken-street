@@ -11,6 +11,7 @@ import React, {
 } from "react";
 import {
   CartItem,
+  CashSession,
   Category,
   LandingVideo,
   Order,
@@ -33,8 +34,21 @@ import {
   calculateDakarDeliveryFee,
   STREET_CHICKEN_COORDS,
 } from "@/lib/utils";
+import {
+  buildPosOrder,
+  closeSessionWithReport,
+  computeZReport,
+  isOrderInSession,
+  PaymentSettlement,
+  PosOrderInput,
+  ZReport,
+} from "@/lib/caisse";
+
+/** Commandes avec leurs lignes et leurs encaissements (order_payments). */
+const ORDER_SELECT = "*, items:order_items(*), payments:order_payments(method, amount_fcfa)";
 
 const STORAGE_KEYS = {
+  cashSessions: "street_chicken_cash_sessions_v1",
   cart: "street_chicken_cart_v1",
   products: "street_chicken_products_v1",
   categories: "street_chicken_categories_v1",
@@ -112,7 +126,23 @@ interface StreetChickenContextValue {
   resetDemoData: () => void;
   staffRole: StaffRole | null;
   setStaffRole: (role: StaffRole | null) => void;
+  // Caisse POS
+  cashSessions: CashSession[];
+  currentCashSession: CashSession | null;
+  openCashSession: (openingCashFcfa: number) => Promise<CashSession>;
+  placePosOrder: (
+    input: PosOrderInput
+  ) => Promise<{ order: Order; settlement: PaymentSettlement }>;
+  /** Toutes les commandes d'une session (requête dédiée en mode Supabase). */
+  fetchSessionOrders: (session: CashSession) => Promise<Order[]>;
+  closeCashSession: (
+    countedCashFcfa: number,
+    notes: string
+  ) => Promise<{ session: CashSession; report: ZReport }>;
 }
+
+/** Erreur métier de la caisse, affichable telle quelle à l'utilisateur. */
+export class CaisseError extends Error {}
 
 const StreetChickenContext = createContext<StreetChickenContextValue | null>(
   null
@@ -179,6 +209,7 @@ export function StreetChickenProvider({
   );
   const [isCartOpen, setIsCartOpen] = useState(false);
   const [staffRole, setStaffRoleState] = useState<StaffRole | null>(null);
+  const [cashSessions, setCashSessions] = useState<CashSession[]>([]);
 
   const channelRef = useRef<BroadcastChannel | null>(null);
 
@@ -194,6 +225,7 @@ export function StreetChickenProvider({
     setVideos(readStorage(STORAGE_KEYS.videos, DEMO_VIDEOS));
     setOrders(readStorage(STORAGE_KEYS.orders, DEMO_ORDERS));
     setCart(readStorage(STORAGE_KEYS.cart, []));
+    setCashSessions(readStorage<CashSession[]>(STORAGE_KEYS.cashSessions, []));
 
     const storedService = readStorage<Partial<ServiceConfig>>(
       STORAGE_KEYS.serviceConfig,
@@ -217,21 +249,38 @@ export function StreetChickenProvider({
     const supabase = getSupabaseClient();
     if (!supabase) return;
 
-    const [catRes, prodRes, vidRes, ordRes] = await Promise.all([
+    const [catRes, prodRes, vidRes, ordRes, cashRes] = await Promise.all([
       supabase.from("categories").select("*").order("display_order"),
       supabase.from("products").select("*").order("name"),
       supabase.from("landing_videos").select("*").order("display_order"),
       supabase
         .from("orders")
-        .select("*, items:order_items(*)")
+        .select(ORDER_SELECT)
         .order("created_at", { ascending: false })
         .limit(50),
+      // RLS : renvoie une liste vide si l'utilisateur n'est pas staff caisse
+      supabase
+        .from("cash_sessions")
+        .select("*")
+        .order("opened_at", { ascending: false })
+        .limit(30),
     ]);
 
     if (catRes.data?.length) setCategories(catRes.data as Category[]);
     if (prodRes.data?.length) setProducts(prodRes.data as Product[]);
     if (vidRes.data?.length) setVideos(vidRes.data as LandingVideo[]);
-    if (ordRes.data) setOrders(ordRes.data as Order[]);
+    if (ordRes.data) {
+      setOrders(ordRes.data as Order[]);
+    } else if (ordRes.error) {
+      // Migration caisse pas encore appliquée : on charge sans order_payments
+      const fallback = await supabase
+        .from("orders")
+        .select("*, items:order_items(*)")
+        .order("created_at", { ascending: false })
+        .limit(50);
+      if (fallback.data) setOrders(fallback.data as Order[]);
+    }
+    if (cashRes.data) setCashSessions(cashRes.data as CashSession[]);
   }, []);
 
   useEffect(() => {
@@ -277,6 +326,11 @@ export function StreetChickenProvider({
           .on(
             "postgres_changes",
             { event: "*", schema: "public", table: "landing_videos" },
+            () => void loadSupabaseState()
+          )
+          .on(
+            "postgres_changes",
+            { event: "*", schema: "public", table: "cash_sessions" },
             () => void loadSupabaseState()
           )
           .subscribe()
@@ -689,15 +743,254 @@ export function StreetChickenProvider({
     [broadcastSync]
   );
 
+  // -------------------------------------------------------------------------
+  // Caisse POS
+  // -------------------------------------------------------------------------
+
+  const currentCashSession = useMemo(
+    () => cashSessions.find((s) => s.status === "open") ?? null,
+    [cashSessions]
+  );
+
+  /** Nom enregistré dans les sessions : email Supabase, sinon le rôle démo. */
+  const getActorName = useCallback(async (): Promise<string> => {
+    const supabase = getSupabaseClient();
+    if (supabase) {
+      const { data } = await supabase.auth.getUser();
+      if (data.user?.email) return data.user.email;
+    }
+    return staffRole ?? "inconnu";
+  }, [staffRole]);
+
+  const openCashSession = useCallback(
+    async (openingCashFcfa: number): Promise<CashSession> => {
+      if (!Number.isInteger(openingCashFcfa) || openingCashFcfa < 0) {
+        throw new CaisseError("Fond de caisse invalide : entier positif attendu.");
+      }
+      if (currentCashSession) {
+        throw new CaisseError("Une caisse est déjà ouverte.");
+      }
+      const openedBy = await getActorName();
+      let session: CashSession = {
+        id: `cs-${Date.now()}`,
+        opened_by: openedBy,
+        closed_by: null,
+        opened_at: new Date().toISOString(),
+        closed_at: null,
+        opening_cash_fcfa: openingCashFcfa,
+        expected_cash_fcfa: null,
+        counted_cash_fcfa: null,
+        total_cash_fcfa: null,
+        total_wave_fcfa: null,
+        total_om_fcfa: null,
+        notes: null,
+        status: "open",
+      };
+
+      const supabase = getSupabaseClient();
+      if (supabase) {
+        const { data, error } = await supabase
+          .from("cash_sessions")
+          .insert({
+            opened_by: openedBy,
+            opening_cash_fcfa: openingCashFcfa,
+            status: "open",
+          })
+          .select()
+          .single();
+        if (error || !data) {
+          // 23505 = violation d'unicité : une autre caisse est déjà ouverte
+          throw new CaisseError(
+            error?.code === "23505"
+              ? "Une caisse est déjà ouverte (sur un autre poste)."
+              : `Ouverture refusée : ${error?.message ?? "erreur inconnue"}`
+          );
+        }
+        session = data as CashSession;
+      }
+
+      setCashSessions((prev) => {
+        const next = [session, ...prev];
+        writeStorage(STORAGE_KEYS.cashSessions, next);
+        return next;
+      });
+      broadcastSync("cash");
+      return session;
+    },
+    [currentCashSession, getActorName, broadcastSync]
+  );
+
+  const placePosOrder = useCallback(
+    async (input: PosOrderInput) => {
+      const orderNumber = `STC-${Math.floor(1100 + Math.random() * 8800)}`;
+      const result = buildPosOrder(input, currentCashSession, {
+        orderId: orderNumber.toLowerCase(),
+        orderNumber,
+        createdAt: new Date().toISOString(),
+      });
+      if (!result.ok) throw new CaisseError(result.error);
+      let order = result.order;
+
+      const supabase = getSupabaseClient();
+      if (supabase) {
+        const { data: inserted, error } = await supabase
+          .from("orders")
+          .insert({
+            order_number: order.order_number,
+            service_type: order.service_type,
+            table_number: order.table_number,
+            pickup_time: order.pickup_time,
+            customer_name: order.customer_name,
+            customer_phone: order.customer_phone,
+            delivery_fee_fcfa: 0,
+            payment_method: order.payment_method,
+            payment_status: order.payment_status,
+            order_status: order.order_status,
+            notes: order.notes,
+            total_fcfa: order.total_fcfa,
+            source: "pos",
+            discount_fcfa: order.discount_fcfa,
+            discount_reason: order.discount_reason,
+            cash_session_id: order.cash_session_id,
+          })
+          .select()
+          .single();
+        if (error || !inserted) {
+          throw new CaisseError(
+            `Commande refusée par le serveur : ${error?.message ?? "erreur inconnue"}`
+          );
+        }
+        const dbId = inserted.id as string;
+        order = {
+          ...order,
+          id: dbId,
+          items: order.items.map((it) => ({ ...it, order_id: dbId })),
+        };
+        // Limite connue : ces trois insertions ne sont pas dans une transaction.
+        const [itemsRes, payRes] = await Promise.all([
+          supabase.from("order_items").insert(
+            order.items.map((it) => ({
+              order_id: dbId,
+              product_id: it.product_id,
+              product_name: it.product_name,
+              quantity: it.quantity,
+              unit_price_fcfa: it.unit_price_fcfa,
+              selected_options: it.selected_options,
+            }))
+          ),
+          (order.payments ?? []).length > 0
+            ? supabase.from("order_payments").insert(
+                (order.payments ?? []).map((p) => ({
+                  order_id: dbId,
+                  method: p.method,
+                  amount_fcfa: p.amount_fcfa,
+                  cash_session_id: order.cash_session_id,
+                }))
+              )
+            : Promise.resolve({ error: null }),
+        ]);
+        if (itemsRes.error || payRes.error) {
+          throw new CaisseError(
+            `Commande ${order.order_number} créée, mais détail incomplet : ${
+              itemsRes.error?.message ?? payRes.error?.message
+            }. Vérifiez-la dans Supabase.`
+          );
+        }
+      }
+
+      const saved = order;
+      setOrders((prev) => {
+        const next = [saved, ...prev];
+        writeStorage(STORAGE_KEYS.orders, next);
+        return next;
+      });
+      broadcastSync("orders");
+      return { order: saved, settlement: result.settlement };
+    },
+    [currentCashSession, broadcastSync]
+  );
+
+  const fetchSessionOrders = useCallback(
+    async (session: CashSession): Promise<Order[]> => {
+      const supabase = getSupabaseClient();
+      if (!supabase) {
+        return orders.filter((o) => isOrderInSession(o, session));
+      }
+      let query = supabase
+        .from("orders")
+        .select(ORDER_SELECT)
+        .gte("created_at", session.opened_at)
+        .order("created_at", { ascending: true });
+      if (session.closed_at) query = query.lte("created_at", session.closed_at);
+      const { data, error } = await query;
+      if (error) {
+        throw new CaisseError(`Lecture des commandes impossible : ${error.message}`);
+      }
+      return (data as Order[]).filter((o) => isOrderInSession(o, session));
+    },
+    [orders]
+  );
+
+  const closeCashSession = useCallback(
+    async (countedCashFcfa: number, notes: string) => {
+      if (!Number.isInteger(countedCashFcfa) || countedCashFcfa < 0) {
+        throw new CaisseError("Montant compté invalide : entier positif attendu.");
+      }
+      const session = currentCashSession;
+      if (!session) throw new CaisseError("Aucune caisse ouverte.");
+
+      const closedAt = new Date().toISOString();
+      const closedBy = await getActorName();
+      const sessionOrders = await fetchSessionOrders(session);
+      const report = computeZReport(
+        session,
+        sessionOrders,
+        countedCashFcfa,
+        new Date(closedAt)
+      );
+      const closed = closeSessionWithReport(session, report, closedBy, notes, closedAt);
+
+      const supabase = getSupabaseClient();
+      if (supabase) {
+        const { error } = await supabase
+          .from("cash_sessions")
+          .update({
+            status: "closed",
+            closed_by: closed.closed_by,
+            closed_at: closed.closed_at,
+            counted_cash_fcfa: closed.counted_cash_fcfa,
+            expected_cash_fcfa: closed.expected_cash_fcfa,
+            total_cash_fcfa: closed.total_cash_fcfa,
+            total_wave_fcfa: closed.total_wave_fcfa,
+            total_om_fcfa: closed.total_om_fcfa,
+            notes: closed.notes,
+          })
+          .eq("id", session.id);
+        if (error) throw new CaisseError(`Clôture refusée : ${error.message}`);
+      }
+
+      setCashSessions((prev) => {
+        const next = prev.map((s) => (s.id === session.id ? closed : s));
+        writeStorage(STORAGE_KEYS.cashSessions, next);
+        return next;
+      });
+      broadcastSync("cash");
+      return { session: closed, report };
+    },
+    [currentCashSession, getActorName, fetchSessionOrders, broadcastSync]
+  );
+
   const resetDemoData = useCallback(() => {
     setCategories(DEMO_CATEGORIES);
     setProducts(DEMO_PRODUCTS);
     setVideos(DEMO_VIDEOS);
     setOrders(DEMO_ORDERS);
+    setCashSessions([]);
     writeStorage(STORAGE_KEYS.categories, DEMO_CATEGORIES);
     writeStorage(STORAGE_KEYS.products, DEMO_PRODUCTS);
     writeStorage(STORAGE_KEYS.videos, DEMO_VIDEOS);
     writeStorage(STORAGE_KEYS.orders, DEMO_ORDERS);
+    writeStorage(STORAGE_KEYS.cashSessions, []);
     broadcastSync("reset");
   }, [broadcastSync]);
 
@@ -739,6 +1032,12 @@ export function StreetChickenProvider({
     resetDemoData,
     staffRole,
     setStaffRole,
+    cashSessions,
+    currentCashSession,
+    openCashSession,
+    placePosOrder,
+    fetchSessionOrders,
+    closeCashSession,
   };
 
   return (

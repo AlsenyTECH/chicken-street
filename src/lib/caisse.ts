@@ -201,6 +201,120 @@ export function getOrderPayments(order: Order): OrderPayment[] {
 }
 
 // ---------------------------------------------------------------------------
+// Commande comptoir
+// ---------------------------------------------------------------------------
+
+export interface PosOrderInput {
+  lines: PosLine[];
+  serviceType: "dine_in" | "takeaway";
+  tableNumber: number | null;
+  customerName: string;
+  customerPhone: string;
+  discount: Discount | null;
+  /** Ce que le client remet, par moyen (avant monnaie rendue). */
+  tendered: OrderPayment[];
+  notes: string;
+}
+
+export interface PosOrderIds {
+  orderId: string;
+  orderNumber: string;
+  createdAt: string;
+}
+
+export type PosOrderResult =
+  | { ok: true; order: Order; settlement: PaymentSettlement }
+  | { ok: false; error: string };
+
+/** Préfixe des notes cuisine dans selected_options (la table n'a pas de colonne dédiée). */
+export const KITCHEN_NOTE_PREFIX = "Note : ";
+
+/**
+ * Vérifie le ticket et construit la commande à enregistrer.
+ * La commande part en cuisine (pending) et est déjà payée.
+ */
+export function buildPosOrder(
+  input: PosOrderInput,
+  session: CashSession | null,
+  ids: PosOrderIds
+): PosOrderResult {
+  if (!session || session.status !== "open") {
+    return { ok: false, error: "Ouvrez la caisse avant d'encaisser." };
+  }
+  if (input.lines.length === 0) {
+    return { ok: false, error: "Le ticket est vide." };
+  }
+  for (const l of input.lines) {
+    if (!Number.isInteger(l.quantity) || l.quantity <= 0) {
+      return { ok: false, error: `Quantité invalide pour ${l.name}.` };
+    }
+    if (!Number.isInteger(l.unitPriceFcfa) || l.unitPriceFcfa < 0) {
+      return { ok: false, error: `Prix invalide pour ${l.name}.` };
+    }
+  }
+  if (
+    input.serviceType === "dine_in" &&
+    (!input.tableNumber || input.tableNumber <= 0)
+  ) {
+    return { ok: false, error: "Choisissez un numéro de table." };
+  }
+
+  const subtotal = computeSubtotal(input.lines);
+  if (input.discount) {
+    const err = validateDiscount(input.discount, subtotal);
+    if (err) return { ok: false, error: err };
+  }
+  const totals = computeTicketTotals(input.lines, input.discount);
+  const settlement = settlePayments(totals.totalFcfa, input.tendered);
+  if (!settlement.ok) {
+    return { ok: false, error: settlement.error ?? "Paiement invalide." };
+  }
+
+  const isDineIn = input.serviceType === "dine_in";
+  const order: Order = {
+    id: ids.orderId,
+    order_number: ids.orderNumber,
+    service_type: input.serviceType,
+    table_number: isDineIn ? input.tableNumber : null,
+    pickup_time: isDineIn ? null : "Comptoir",
+    customer_name:
+      input.customerName.trim() ||
+      (isDineIn ? `Table ${input.tableNumber}` : "Client Comptoir"),
+    customer_phone: input.customerPhone.trim(),
+    delivery_address_text: null,
+    delivery_landmark: null,
+    delivery_lat: null,
+    delivery_lng: null,
+    delivery_fee_fcfa: 0,
+    payment_method: resolvePaymentMethod(settlement.recordedPayments),
+    payment_status: "paid",
+    order_status: "pending",
+    notes: input.notes.trim() || null,
+    total_fcfa: totals.totalFcfa,
+    created_at: ids.createdAt,
+    source: "pos",
+    discount_fcfa: totals.discountFcfa,
+    discount_reason:
+      totals.discountFcfa > 0 ? input.discount?.reason.trim() ?? null : null,
+    payments: settlement.recordedPayments,
+    cash_session_id: session.id,
+    items: input.lines.map((l, idx) => ({
+      id: `${ids.orderId}-item-${idx + 1}`,
+      order_id: ids.orderId,
+      product_id: l.productId,
+      product_name: l.name,
+      quantity: l.quantity,
+      unit_price_fcfa: l.unitPriceFcfa,
+      selected_options: [
+        ...l.options,
+        ...(l.note?.trim() ? [`${KITCHEN_NOTE_PREFIX}${l.note.trim()}`] : []),
+      ],
+    })),
+  };
+  return { ok: true, order, settlement };
+}
+
+// ---------------------------------------------------------------------------
 // Z de caisse
 // ---------------------------------------------------------------------------
 
@@ -305,6 +419,28 @@ export function computeZReport(
   r.varianceFcfa =
     countedCashFcfa === null ? null : countedCashFcfa - r.expectedCashFcfa;
   return r;
+}
+
+/** Session clôturée, avec les totaux du Z figés. */
+export function closeSessionWithReport(
+  session: CashSession,
+  report: ZReport,
+  closedBy: string,
+  notes: string,
+  closedAt: string
+): CashSession {
+  return {
+    ...session,
+    status: "closed",
+    closed_by: closedBy,
+    closed_at: closedAt,
+    counted_cash_fcfa: report.countedCashFcfa,
+    expected_cash_fcfa: report.expectedCashFcfa,
+    total_cash_fcfa: report.cashFcfa,
+    total_wave_fcfa: report.waveFcfa,
+    total_om_fcfa: report.orangeMoneyFcfa,
+    notes: notes.trim() || null,
+  };
 }
 
 /** Export CSV (séparateur « ; » pour Excel en français). */

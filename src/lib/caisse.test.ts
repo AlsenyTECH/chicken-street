@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildPosOrder,
   computeDiscountAmount,
   computeTicketTotals,
   computeZReport,
@@ -148,6 +149,62 @@ describe("paiements d'une commande", () => {
     expect(getOrderPayments(makeOrder({ payment_method: "wave", total_fcfa: 4000 }))).toEqual([
       { method: "wave", amount_fcfa: 4000 },
     ]);
+  });
+});
+
+describe("commande comptoir", () => {
+  const ids = { orderId: "stc-1", orderNumber: "STC-1", createdAt: "2026-12-03T12:00:00.000Z" };
+  const base = {
+    lines: [{ ...lines[0], note: "bien chaud" }, lines[1]],
+    serviceType: "takeaway" as const,
+    tableNumber: null,
+    customerName: "",
+    customerPhone: "",
+    discount: { type: "fixed" as const, value: 1500, reason: "Geste commercial" },
+    tendered: [
+      { method: "wave" as const, amount_fcfa: 5000 },
+      { method: "cash" as const, amount_fcfa: 10000 },
+    ],
+    notes: "",
+  };
+
+  it("construit une commande payée, envoyée en cuisine", () => {
+    const r = buildPosOrder(base, session, ids);
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.order.source).toBe("pos");
+    expect(r.order.order_status).toBe("pending");
+    expect(r.order.payment_status).toBe("paid");
+    expect(r.order.total_fcfa).toBe(10000);
+    expect(r.order.discount_fcfa).toBe(1500);
+    expect(r.order.discount_reason).toBe("Geste commercial");
+    expect(r.order.payment_method).toBe("mixed");
+    expect(r.order.cash_session_id).toBe("s1");
+    expect(r.settlement.changeFcfa).toBe(5000);
+    expect(r.order.payments).toEqual([
+      { method: "cash", amount_fcfa: 5000 },
+      { method: "wave", amount_fcfa: 5000 },
+    ]);
+    expect(r.order.items[0].selected_options).toContain("Note : bien chaud");
+    expect(r.order.customer_name).toBe("Client Comptoir");
+  });
+
+  it("refuse sans caisse ouverte", () => {
+    expect(buildPosOrder(base, null, ids).ok).toBe(false);
+    expect(buildPosOrder(base, { ...session, status: "closed" }, ids).ok).toBe(false);
+  });
+
+  it("refuse un ticket vide, une table manquante ou une remise sans motif", () => {
+    expect(buildPosOrder({ ...base, lines: [] }, session, ids).ok).toBe(false);
+    expect(buildPosOrder({ ...base, serviceType: "dine_in" }, session, ids).ok).toBe(false);
+    expect(
+      buildPosOrder({ ...base, discount: { type: "fixed", value: 500, reason: "" } }, session, ids).ok
+    ).toBe(false);
+  });
+
+  it("refuse un paiement insuffisant", () => {
+    const r = buildPosOrder({ ...base, tendered: [{ method: "cash", amount_fcfa: 2000 }] }, session, ids);
+    expect(r.ok).toBe(false);
   });
 });
 
