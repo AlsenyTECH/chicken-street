@@ -6,7 +6,7 @@ import { Check, Clock, CreditCard, Lock, Plus, X } from "lucide-react";
 import { Order, OrderPayment } from "@/types/street-chicken";
 import { CaisseError, useStreetChickenStore } from "@/lib/store";
 import { KITCHEN_NOTE_PREFIX, PaymentSettlement } from "@/lib/caisse";
-import { FloorTable, formatElapsed, getElapsedMinutes } from "@/lib/tables";
+import { FloorTable, formatElapsed, getElapsedMinutes, getUnpaidOrders } from "@/lib/tables";
 import { formatFCFA, getOrderStatusLabel } from "@/lib/utils";
 import PaymentModal from "@/components/caisse/PaymentModal";
 import { TABLE_STATUS_META } from "./tableStatus";
@@ -42,7 +42,10 @@ export default function TableDetailPanel({
 
   const n = ft.table.table_number;
   const meta = TABLE_STATUS_META[ft.status];
-  const canSettle = currentCashSession !== null && ft.dueFcfa > 0;
+  // Le critère est « reste-t-il une commande impayée », pas « le dû est-il > 0 » :
+  // un repas offert (remise 100 %) doit pouvoir être clôturé, sinon sa table
+  // resterait « À encaisser » pour toujours.
+  const canSettle = currentCashSession !== null && getUnpaidOrders(ft.openOrders).length > 0;
 
   const markServed = async (orderId: string) => {
     setServingId(orderId);

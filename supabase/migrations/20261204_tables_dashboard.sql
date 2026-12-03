@@ -59,30 +59,55 @@ ALTER TABLE public.orders
 CREATE OR REPLACE FUNCTION public.stamp_order_status_times()
 RETURNS TRIGGER AS $$
 BEGIN
-  IF NEW.order_status = 'ready' AND NEW.ready_at IS NULL THEN
-    NEW.ready_at = NOW();
+  -- On ignore toujours les valeurs envoyées par le client : à la création,
+  -- elles repartent de NULL ; à la mise à jour, des valeurs déjà en base.
+  IF TG_OP = 'INSERT' THEN
+    NEW.ready_at := NULL;
+    NEW.completed_at := NULL;
+  ELSE
+    NEW.ready_at := OLD.ready_at;
+    NEW.completed_at := OLD.completed_at;
+  END IF;
+
+  -- "ready" ou "delivering" : la cuisine a terminé (une livraison qui part
+  -- sans être passée par "ready" était forcément prête).
+  IF NEW.order_status IN ('ready', 'delivering') AND NEW.ready_at IS NULL THEN
+    NEW.ready_at := NOW();
   END IF;
   IF NEW.order_status = 'completed' AND NEW.completed_at IS NULL THEN
-    NEW.completed_at = NOW();
+    NEW.completed_at := NOW();
   END IF;
-  -- Une commande servie directement sans passer par "ready"
-  IF NEW.order_status = 'completed' AND NEW.ready_at IS NULL THEN
-    NEW.ready_at = NEW.completed_at;
-  END IF;
+  -- Servie sans passer par "ready" : ready_at reste NULL et le dashboard
+  -- ignore l'échantillon (pas de faux temps de 0 minute).
   RETURN NEW;
 END;
 $$ LANGUAGE plpgsql SET search_path = public;
 
+-- Sur toutes les colonnes : un UPDATE qui ne toucherait que ready_at est aussi
+-- intercepté (et neutralisé).
 DROP TRIGGER IF EXISTS trg_orders_status_times ON public.orders;
 CREATE TRIGGER trg_orders_status_times
-  BEFORE INSERT OR UPDATE OF order_status ON public.orders
+  BEFORE INSERT OR UPDATE ON public.orders
   FOR EACH ROW EXECUTE FUNCTION public.stamp_order_status_times();
 
 CREATE INDEX IF NOT EXISTS idx_orders_table_open
   ON public.orders(table_number) WHERE service_type = 'dine_in' AND order_status <> 'cancelled';
 
 -- ----------------------------------------------------------------------------
--- 3. Encaissement d'une addition ouverte : le staff caisse passe une commande
---    sur place de "pending" à "paid". La policy "Staff update orders" (schema.sql)
---    l'autorise déjà pour admin / cuisine / livreur ; rien à ajouter ici.
+-- 3. Statut de paiement : seul le staff l'établit
+--    Avant les webhooks Wave / Orange Money (Lot 4), rien ne prouve qu'un
+--    client a payé : une commande créée sans être staff part toujours en
+--    "pending" (pas payée) et "pending" côté cuisine. Sinon, avec la seule clé
+--    publique, n'importe qui pourrait créer une commande sur place « payée »
+--    et sa table apparaîtrait réglée.
+--    Policy RESTRICTIVE : s'ajoute (ET logique) à "Public create orders".
 -- ----------------------------------------------------------------------------
+DROP POLICY IF EXISTS "Only staff create paid orders" ON public.orders;
+CREATE POLICY "Only staff create paid orders" ON public.orders
+  AS RESTRICTIVE FOR INSERT WITH CHECK (
+    (payment_status = 'pending' AND order_status = 'pending')
+    OR public.is_staff(ARRAY['admin', 'cuisine'])
+  );
+
+-- L'encaissement d'une addition ouverte (pending -> paid) passe par la policy
+-- "Staff update orders" de schema.sql (admin / cuisine / livreur).

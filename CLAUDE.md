@@ -34,6 +34,12 @@ Statut : projet secondaire, avancé en sessions ponctuelles (hors priorités Mat
   - `CashSessionPanels` (ouverture, Z, historique) ;
   - `PrintTickets` + `usePrintJob` : impression 80 mm via un portail `.print-root` sur `<body>` ; le CSS `@media print` de `globals.css` masque le reste.
 - Notes cuisine : stockées dans `order_items.selected_options` avec le préfixe `Note : ` (pas de colonne dédiée).
+- `src/lib/tables.ts` (+ tests) : statut de table **déduit des commandes** (jamais stocké), addition, répartition d'un paiement mixte sur plusieurs commandes, plan de salle.
+- `src/app/admin/tables/page.tsx` + `src/components/tables/` : plan de salle, panneau de table, configuration, planche de QR codes (impression A4 via la page CSS nommée `a4`).
+- `src/lib/analytics.ts` (+ tests) : calculs du dashboard (périodes en heure de Dakar, KPI, répartitions, top 10, affluence, temps moyens).
+- `src/app/admin/dashboard/page.tsx` + `src/components/dashboard/` : graphiques faits main en SVG/CSS (pas de lib).
+- Addition ouverte : commande sur place créée par la caisse avec `deferPayment` (payment_status `pending`), réglée ensuite depuis `/admin/tables` ; à l'encaissement, `cash_session_id` = session courante, donc elle compte dans le Z de la session d'encaissement.
+- Paiement : une commande du site arrive **toujours** en `pending` (Wave / OM non vérifiés avant le Lot 4) ; c'est le staff qui confirme.
 
 ## Conventions
 - Interface en français, montants en FCFA entiers.
@@ -44,13 +50,15 @@ Statut : projet secondaire, avancé en sessions ponctuelles (hors priorités Mat
 - [x] Socle (SPEC.md) : landing, menu, commande, suivi, KDS, livreurs, menu admin.
 - [ ] Lot 1
   - [x] Caisse POS + Z de caisse (`/admin/caisse`), vérifiée en mode démo dans un navigateur (03/12/2026).
-  - [ ] Mode Supabase de la caisse : migration `20261203_caisse_pos.sql` écrite, **pas encore testée sur une vraie base**.
-  - [ ] Dashboard (`/admin/dashboard`).
-  - [ ] Tables + QR codes (`/admin/tables`).
-- Limites connues de la caisse :
-  - en mode Supabase, commande + lignes + paiements = 3 insertions hors transaction (à passer en fonction RPC) ;
-  - rôle `caissier` absent (Lot 2) : caisse ouverte à `admin` et `cuisine` ;
-  - une commande appartient au Z selon sa date de création, pas sa date d'encaissement : une livraison soldée le lendemain n'apparaît pas dans le Z du lendemain.
+  - [x] Dashboard (`/admin/dashboard`) et Tables + QR codes (`/admin/tables`), relus par 3 relecteurs (calculs, sécurité, navigateur) et corrigés, vérifiés en mode démo (03/12/2026).
+  - [ ] **Mode Supabase du Lot 1 jamais testé sur une vraie base** : migrations `20261203_caisse_pos.sql` puis `20261204_tables_dashboard.sql`.
+  - [ ] Impression à valider sur la vraie imprimante thermique (`@page 80mm auto` est ignoré par Chrome, le pilote impose alors son rouleau : voulu, à confirmer).
+- Limites connues du Lot 1 :
+  - en mode Supabase, commande + lignes + paiements (et l'encaissement d'une table) ne sont pas dans une transaction : à passer en fonctions RPC ;
+  - rôle `caissier` absent (Lot 2) : caisse et tables ouvertes à `admin` et `cuisine`, dashboard à `admin` ;
+  - une commande sans rattachement de caisse (site) appartient au Z selon sa date de création ;
+  - le dashboard ne se met pas à jour seul (bouton Actualiser) ; son top 10 est en CA « lignes » (avant remise, hors livraison) ;
+  - une addition ouverte créée dans une session puis réglée dans une autre apparaît « non encaissée » dans le premier Z et encaissée dans le second.
 - [ ] Lot 2 : Stocks, Livreurs avancé, RBAC + audit.
 - [ ] Lot 3 : Réseaux sociaux, Promos / Fidélité, `/mon-compte`.
 - [ ] Lot 4 : Wave / Orange Money / WhatsApp API.
@@ -58,3 +66,4 @@ Statut : projet secondaire, avancé en sessions ponctuelles (hors priorités Mat
 ## Sécurité : à corriger avant toute mise en ligne avec de vrais clients
 - `orders` / `order_items` sont lisibles par tous (`USING (true)`) : n'importe qui avec la clé publique liste noms, téléphones et GPS. Remplacer par une fonction RPC qui renvoie une seule commande par identifiant.
 - Le total est calculé par le navigateur et inséré tel quel : le recalculer côté serveur (trigger sur `order_items` + prix de `products`), sinon le Z de caisse peut être faussé.
+- Déjà corrigé (migration 20261204) : un non-staff ne peut créer qu'une commande `pending` / `pending` ; `ready_at` / `completed_at` sont posés par trigger et ne peuvent plus être fournis par le client.

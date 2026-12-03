@@ -348,28 +348,50 @@ export default function AdminKdsPage() {
                   <div className="mt-5 space-y-3 border-t border-white/10 pt-4">
                     <div className="flex items-center justify-between text-xs">
                       <span className="text-zinc-400">
-                        {getPaymentMethodLabel(order.payment_method)} ·{" "}
+                        {order.payment_status !== "paid" &&
+                        order.service_type === "dine_in" &&
+                        !order.payments?.length
+                          ? "Addition ouverte"
+                          : getPaymentMethodLabel(order.payment_method)}{" "}
+                        ·{" "}
                         <strong className="text-white">
                           {formatFCFA(order.total_fcfa)}
                         </strong>
                       </span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void updatePaymentStatus(
-                            order.id,
-                            order.payment_status === "paid" ? "pending" : "paid"
-                          )
-                        }
-                        className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-bold ${
-                          order.payment_status === "paid"
-                            ? "bg-emerald-500/20 text-emerald-300"
-                            : "bg-amber-500/20 text-amber-300"
-                        }`}
-                      >
-                        <CheckCircle2 className="h-3 w-3" />
-                        {order.payment_status === "paid" ? "Payé" : "Encaisser"}
-                      </button>
+                      {order.source === "pos" && order.payment_status === "paid" ? (
+                        // Encaissée à la caisse : ses paiements sont dans le Z,
+                        // on ne la repasse jamais en impayée depuis le KDS.
+                        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-2.5 py-1 text-[11px] font-bold text-emerald-300">
+                          <CheckCircle2 className="h-3 w-3" /> Payé (caisse)
+                        </span>
+                      ) : order.service_type === "dine_in" && order.payment_status !== "paid" ? (
+                        // Sur place : on encaisse toute la table (session de
+                        // caisse, paiement mixte, monnaie), pas une commande isolée.
+                        <Link
+                          href="/admin/tables"
+                          className="inline-flex items-center gap-1 rounded-full bg-amber-500/20 px-2.5 py-1 text-[11px] font-bold text-amber-300"
+                        >
+                          Encaisser la table {order.table_number} →
+                        </Link>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void updatePaymentStatus(
+                              order.id,
+                              order.payment_status === "paid" ? "pending" : "paid"
+                            )
+                          }
+                          className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-bold ${
+                            order.payment_status === "paid"
+                              ? "bg-emerald-500/20 text-emerald-300"
+                              : "bg-amber-500/20 text-amber-300"
+                          }`}
+                        >
+                          <CheckCircle2 className="h-3 w-3" />
+                          {order.payment_status === "paid" ? "Payé" : "Encaisser"}
+                        </button>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-2">

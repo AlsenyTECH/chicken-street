@@ -215,7 +215,13 @@ function TableForm({
             <input
               inputMode="numeric"
               value={number}
-              onChange={(e) => setNumber(e.target.value.replace(/\D/g, ""))}
+              onChange={(e) => {
+                const next = e.target.value.replace(/\D/g, "");
+                // Tant que le nom est celui par défaut (« Table N »), il suit le
+                // numéro ; un nom personnalisé (« Terrasse VIP ») n'est pas touché.
+                if (label.trim() === `Table ${number}`) setLabel(`Table ${next}`);
+                setNumber(next);
+              }}
               className={input}
               required
             />

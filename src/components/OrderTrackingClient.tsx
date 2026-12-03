@@ -301,7 +301,11 @@ export default function OrderTrackingClient({ orderId }: { orderId: string }) {
                     : "font-bold text-amber-400"
                 }
               >
-                {order.payment_status === "paid" ? "Payé" : "À régler"}
+                {order.payment_status === "paid"
+                  ? "Payé"
+                  : order.payment_method === "cash"
+                  ? "À régler"
+                  : "Paiement à confirmer par le restaurant"}
               </span>
             </p>
 

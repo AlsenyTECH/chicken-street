@@ -106,7 +106,10 @@ export default function CheckoutPanel({
     try {
       const order = await placeOrder({
         paymentMethod,
-        paymentStatus: paymentMethod === "cash" ? "pending" : "paid",
+        // Toujours "pending" : tant que les webhooks Wave / Orange Money
+        // (Lot 4) n'existent pas, rien ne prouve que le client a payé. C'est
+        // le staff qui confirme l'encaissement (KDS, table ou livreur).
+        paymentStatus: "pending",
       });
       setConfirmedOrder(order);
     } finally {

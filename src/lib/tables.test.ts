@@ -404,3 +404,15 @@ describe("utilitaires des tables", () => {
     expect(normalizeSiteOrigin("pas une adresse")).toBeNull();
   });
 });
+
+describe("non-régression relecture", () => {
+  it("une table offerte (0 FCFA, remise 100 %) peut être clôturée sans paiement", () => {
+    const meal = order({ id: "staff", total_fcfa: 0, order_status: "completed" });
+    expect(getTableStatus([meal])).toBe("billing");
+    const r = settleTable([meal], [], session);
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.dueFcfa).toBe(0);
+    expect(r.updates).toEqual([{ orderId: "staff", payments: [], payment_method: "cash" }]);
+  });
+});

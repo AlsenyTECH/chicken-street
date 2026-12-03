@@ -364,14 +364,36 @@ export function QrSheet({ cards }: { cards: QrCardData[] }) {
             <span style={{ fontSize: "11pt", fontWeight: 800, letterSpacing: "0.03em" }}>CHICKEN STREET®</span>
           </div>
           <div>
-            <div style={{ fontSize: "22pt", fontWeight: 900, lineHeight: 1.1 }}>Table {c.tableNumber}</div>
+            {/* nowrap + taille réduite : « Table 120 » tient sur une ligne */}
+            <div style={{ fontSize: "18pt", fontWeight: 900, lineHeight: 1.1, whiteSpace: "nowrap" }}>
+              Table {c.tableNumber}
+            </div>
             {c.label !== `Table ${c.tableNumber}` && (
-              <div style={{ fontSize: "10pt", fontWeight: 700 }}>{c.label}</div>
+              <div
+                style={{
+                  fontSize: "10pt",
+                  fontWeight: 700,
+                  whiteSpace: "nowrap",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                }}
+              >
+                {c.label}
+              </div>
             )}
             <div style={{ fontSize: "8pt", color: "#444" }}>{c.zone}</div>
           </div>
+          {/* Carte de hauteur fixe : le QR rétrécit quand une ligne de nom s'ajoute */}
           {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img src={c.qrSrc} alt={`QR code table ${c.tableNumber}`} style={{ width: "40mm", height: "40mm" }} />
+          <img
+            src={c.qrSrc}
+            alt={`QR code table ${c.tableNumber}`}
+            style={
+              c.label !== `Table ${c.tableNumber}`
+                ? { width: "35mm", height: "35mm" }
+                : { width: "40mm", height: "40mm" }
+            }
+          />
           <div style={{ fontSize: "10pt", fontWeight: 700 }}>Scannez pour commander</div>
         </div>
       ))}

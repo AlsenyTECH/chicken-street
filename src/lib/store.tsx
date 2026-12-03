@@ -55,6 +55,28 @@ import {
 /** Commandes avec leurs lignes et leurs encaissements (order_payments). */
 const ORDER_SELECT = "*, items:order_items(*), payments:order_payments(method, amount_fcfa)";
 
+/** PostgREST renvoie au plus 1000 lignes par requête. */
+const PAGE_SIZE = 1000;
+
+/**
+ * Lit toutes les pages d'une requête de commandes.
+ * `page(from, to)` construit la requête pour les lignes [from, to].
+ */
+async function fetchAllOrderPages(
+  page: (
+    from: number,
+    to: number
+  ) => PromiseLike<{ data: unknown[] | null; error: { message: string } | null }>
+): Promise<Order[]> {
+  const all: Order[] = [];
+  for (let from = 0; ; from += PAGE_SIZE) {
+    const { data, error } = await page(from, from + PAGE_SIZE - 1);
+    if (error) throw new CaisseError(`Lecture des commandes impossible : ${error.message}`);
+    all.push(...((data ?? []) as Order[]));
+    if (!data || data.length < PAGE_SIZE) return all;
+  }
+}
+
 const STORAGE_KEYS = {
   cashSessions: "street_chicken_cash_sessions_v1",
   tables: "street_chicken_tables_v1",
@@ -272,7 +294,7 @@ export function StreetChickenProvider({
     const supabase = getSupabaseClient();
     if (!supabase) return;
 
-    const [catRes, prodRes, vidRes, ordRes, cashRes, tablesRes] = await Promise.all([
+    const [catRes, prodRes, vidRes, ordRes, cashRes, tablesRes, openTableRes] = await Promise.all([
       supabase.from("categories").select("*").order("display_order"),
       supabase.from("products").select("*").order("name"),
       supabase.from("landing_videos").select("*").order("display_order"),
@@ -288,13 +310,29 @@ export function StreetChickenProvider({
         .order("opened_at", { ascending: false })
         .limit(30),
       supabase.from("restaurant_tables").select("*").order("table_number"),
+      // Additions de table encore ouvertes, quel que soit leur âge : sans
+      // cette requête, une commande sortie des 50 dernières ferait apparaître
+      // sa table « Libre » et ne serait jamais encaissée.
+      supabase
+        .from("orders")
+        .select(ORDER_SELECT)
+        .eq("service_type", "dine_in")
+        .neq("order_status", "cancelled")
+        .or("payment_status.eq.pending,order_status.neq.completed"),
     ]);
 
     if (catRes.data?.length) setCategories(catRes.data as Category[]);
     if (prodRes.data?.length) setProducts(prodRes.data as Product[]);
     if (vidRes.data?.length) setVideos(vidRes.data as LandingVideo[]);
     if (ordRes.data) {
-      setOrders(ordRes.data as Order[]);
+      // Fusion sans doublon des 50 récentes et des additions ouvertes
+      const byId = new Map<string, Order>();
+      for (const o of [...(ordRes.data as Order[]), ...((openTableRes.data ?? []) as Order[])]) {
+        byId.set(o.id, o);
+      }
+      setOrders(
+        [...byId.values()].sort((a, b) => b.created_at.localeCompare(a.created_at))
+      );
     } else if (ordRes.error) {
       // Migration caisse pas encore appliquée : on charge sans order_payments
       const fallback = await supabase
@@ -647,7 +685,11 @@ export function StreetChickenProvider({
             ? {
                 ...o,
                 order_status: status,
-                ready_at: status === "ready" && !o.ready_at ? now : o.ready_at,
+                // Comme le trigger SQL : "delivering" implique que c'était prêt
+                ready_at:
+                  (status === "ready" || status === "delivering") && !o.ready_at
+                    ? now
+                    : o.ready_at,
                 completed_at:
                   status === "completed" && !o.completed_at ? now : o.completed_at,
               }
@@ -958,17 +1000,30 @@ export function StreetChickenProvider({
       if (!supabase) {
         return orders.filter((o) => isOrderInSession(o, session));
       }
-      let query = supabase
-        .from("orders")
-        .select(ORDER_SELECT)
-        .gte("created_at", session.opened_at)
-        .order("created_at", { ascending: true });
-      if (session.closed_at) query = query.lte("created_at", session.closed_at);
-      const { data, error } = await query;
-      if (error) {
-        throw new CaisseError(`Lecture des commandes impossible : ${error.message}`);
-      }
-      return (data as Order[]).filter((o) => isOrderInSession(o, session));
+      // Deux familles, comme isOrderInSession :
+      //  1. les commandes rattachées à la session (caisse, additions de table
+      //     réglées pendant la session, même créées avant son ouverture) ;
+      //  2. les commandes sans rattachement (site) créées pendant la session.
+      const [attached, byTime] = await Promise.all([
+        fetchAllOrderPages((from, to) =>
+          supabase
+            .from("orders")
+            .select(ORDER_SELECT)
+            .eq("cash_session_id", session.id)
+            .order("created_at", { ascending: true })
+            .range(from, to)
+        ),
+        fetchAllOrderPages((from, to) => {
+          let q = supabase
+            .from("orders")
+            .select(ORDER_SELECT)
+            .is("cash_session_id", null)
+            .gte("created_at", session.opened_at);
+          if (session.closed_at) q = q.lte("created_at", session.closed_at);
+          return q.order("created_at", { ascending: true }).range(from, to);
+        }),
+      ]);
+      return [...attached, ...byTime].filter((o) => isOrderInSession(o, session));
     },
     [orders]
   );
@@ -1108,7 +1163,7 @@ export function StreetChickenProvider({
       if (supabase) {
         // Limite connue : pas de transaction (une fonction RPC serait plus sûre).
         for (const u of result.updates) {
-          const { error } = await supabase
+          const { data: updated, error } = await supabase
             .from("orders")
             .update({
               payment_status: "paid",
@@ -1116,8 +1171,18 @@ export function StreetChickenProvider({
               cash_session_id: sessionId,
             })
             .eq("id", u.orderId)
-            .eq("payment_status", "pending"); // ne jamais encaisser deux fois
+            .eq("payment_status", "pending") // ne jamais encaisser deux fois
+            .select("id");
           if (error) throw new CaisseError(`Encaissement refusé : ${error.message}`);
+          // Un UPDATE qui ne touche aucune ligne ne renvoie PAS d'erreur avec
+          // supabase-js : on compte les lignes, sinon les paiements seraient
+          // enregistrés une 2e fois (autre poste plus rapide, état périmé).
+          if (!updated || updated.length !== 1) {
+            throw new CaisseError(
+              "Cette addition vient d'être encaissée sur un autre poste. Rien n'a été enregistré en double : actualisez la page."
+            );
+          }
+          if (u.payments.length === 0) continue; // commande à 0 FCFA (offerte)
           const { error: payErr } = await supabase.from("order_payments").insert(
             u.payments.map((p) => ({
               order_id: u.orderId,
@@ -1178,22 +1243,15 @@ export function StreetChickenProvider({
       if (!supabase) {
         return orders.filter((o) => o.created_at >= fromIso && o.created_at < toIso);
       }
-      // PostgREST plafonne à 1000 lignes par requête : on pagine.
-      const PAGE = 1000;
-      const all: Order[] = [];
-      for (let from = 0; ; from += PAGE) {
-        const { data, error } = await supabase
+      return fetchAllOrderPages((from, to) =>
+        supabase
           .from("orders")
           .select(ORDER_SELECT)
           .gte("created_at", fromIso)
           .lt("created_at", toIso)
           .order("created_at", { ascending: true })
-          .range(from, from + PAGE - 1);
-        if (error) throw new CaisseError(`Lecture des commandes impossible : ${error.message}`);
-        all.push(...(data as Order[]));
-        if (!data || data.length < PAGE) break;
-      }
-      return all;
+          .range(from, to)
+      );
     },
     [orders]
   );
