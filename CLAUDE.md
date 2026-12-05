@@ -13,7 +13,10 @@ Statut : projet secondaire, avancé en sessions ponctuelles (hors priorités Mat
 - Carte : leaflet + react-leaflet.
 - Données : **deux modes**, choisis automatiquement dans `src/lib/supabase.ts` :
   - **Mode Démo Local** (sans clés) : `localStorage` + `BroadcastChannel` pour synchroniser les onglets ;
-  - **Mode Supabase** (clés dans `.env.local`) : PostgreSQL, Auth, Realtime. Schéma : `supabase/schema.sql`, puis les migrations de `supabase/migrations/` dans l'ordre (ré-exécutables).
+  - **Mode Supabase** (clés dans `.env.local`) : PostgreSQL, Auth, Realtime. Installation : `supabase/schema.sql`, puis `supabase/migrations/*` dans l'ordre (ré-exécutables), puis `supabase/seed.sql` (menu, généré par `node scripts/generate-seed.mjs` depuis `demo-data.ts`).
+  - Projet Supabase de production : `chicken-street` (réf. `skhejyafekgiizyrihfi`, région Paris, organisation MathNexus, plan gratuit).
+  - Les commandes passent par des fonctions SQL (`place_online_order`, `get_order_tracking`, `create_pos_order`, `settle_table`) : prix recalculés côté serveur, transactions, rôle staff vérifié. Les tables `orders` / `order_items` ne sont lisibles que par le staff.
+  - Les outils MCP de cette session refusent automatiquement le DDL et les suppressions sur Supabase : ces requêtes sont collées par Alseny dans l'éditeur SQL du dashboard.
 - Next 16 diffère de Next 14 : lire `node_modules/next/dist/docs/` avant d'écrire du code (voir `AGENTS.md`).
 
 ## Commandes
@@ -51,11 +54,15 @@ Statut : projet secondaire, avancé en sessions ponctuelles (hors priorités Mat
 - [ ] Lot 1
   - [x] Caisse POS + Z de caisse (`/admin/caisse`), vérifiée en mode démo dans un navigateur (03/12/2026).
   - [x] Dashboard (`/admin/dashboard`) et Tables + QR codes (`/admin/tables`), relus par 3 relecteurs (calculs, sécurité, navigateur) et corrigés, vérifiés en mode démo (03/12/2026).
-  - [ ] **Mode Supabase du Lot 1 jamais testé sur une vraie base** : migrations `20261203_caisse_pos.sql` puis `20261204_tables_dashboard.sql`.
+  - [x] Mode Supabase testé sur la vraie base (05/12/2026) : 12 tests anonymes (lecture, insertion, prix, options, zone, table, fonctions staff) et tests staff (vente, remise, paiement mixte, addition ouverte, encaissement de table, double encaissement, horodatage, clôture), plus parcours navigateur client et back-office. Bug trouvé et corrigé : la clôture de caisse était refusée par la RLS (WITH CHECK manquant).
+  - [x] Sécurité : commandes lisibles par le staff seulement, prix recalculés côté serveur, transactions.
+  - [ ] Mise en ligne Netlify (offre gratuite) depuis `AlsenyTECH/chicken-street` (branche `main`).
   - [ ] Impression à valider sur la vraie imprimante thermique (`@page 80mm auto` est ignoré par Chrome, le pilote impose alors son rouleau : voulu, à confirmer).
+  - [ ] Contenu réel : téléphone, WhatsApp, adresse (`STREET_CHICKEN_COORDS` dans `utils.ts`, `.env`), photos et vidéos, menu et prix (puis `node scripts/generate-seed.mjs` et exécuter `seed.sql`).
 - Limites connues du Lot 1 :
-  - en mode Supabase, commande + lignes + paiements (et l'encaissement d'une table) ne sont pas dans une transaction : à passer en fonctions RPC ;
   - rôle `caissier` absent (Lot 2) : caisse et tables ouvertes à `admin` et `cuisine`, dashboard à `admin` ;
+  - aucune limitation du nombre de commandes anonymes (spam possible via `place_online_order`) ;
+  - le suivi client se rafraîchit toutes les 10 s (pas de temps réel public) ;
   - une commande sans rattachement de caisse (site) appartient au Z selon sa date de création ;
   - le dashboard ne se met pas à jour seul (bouton Actualiser) ; son top 10 est en CA « lignes » (avant remise, hors livraison) ;
   - une addition ouverte créée dans une session puis réglée dans une autre apparaît « non encaissée » dans le premier Z et encaissée dans le second.
@@ -63,7 +70,8 @@ Statut : projet secondaire, avancé en sessions ponctuelles (hors priorités Mat
 - [ ] Lot 3 : Réseaux sociaux, Promos / Fidélité, `/mon-compte`.
 - [ ] Lot 4 : Wave / Orange Money / WhatsApp API.
 
-## Sécurité : à corriger avant toute mise en ligne avec de vrais clients
-- `orders` / `order_items` sont lisibles par tous (`USING (true)`) : n'importe qui avec la clé publique liste noms, téléphones et GPS. Remplacer par une fonction RPC qui renvoie une seule commande par identifiant.
-- Le total est calculé par le navigateur et inséré tel quel : le recalculer côté serveur (trigger sur `order_items` + prix de `products`), sinon le Z de caisse peut être faussé.
-- Déjà corrigé (migration 20261204) : un non-staff ne peut créer qu'une commande `pending` / `pending` ; `ready_at` / `completed_at` sont posés par trigger et ne peuvent plus être fournis par le client.
+## Sécurité
+- Corrigé (migration 20261205) : commandes non lisibles publiquement (suivi par UUID via `get_order_tracking`), prix et frais recalculés côté serveur, caisse et tables en transactions avec contrôle du rôle.
+- Corrigé (migration 20261204) : `ready_at` / `completed_at` posés par trigger, non falsifiables.
+- Avertissements Supabase acceptés : fonctions SECURITY DEFINER appelables (voulu ; les fonctions staff vérifient `is_staff`). `is_staff` doit rester exécutable par `anon` (utilisé par les policies).
+- À faire dans le dashboard Supabase : désactiver les inscriptions publiques (Authentication > Sign In / Providers > « Allow new users to sign up ») et, si disponible, la protection contre les mots de passe divulgués.

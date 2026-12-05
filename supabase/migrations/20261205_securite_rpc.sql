@@ -528,3 +528,15 @@ CREATE POLICY "Staff read order_items" ON public.order_items
 DROP POLICY IF EXISTS "Staff read order_payments" ON public.order_payments;
 CREATE POLICY "Staff read order_payments" ON public.order_payments
   FOR SELECT USING (public.is_staff(ARRAY['admin', 'cuisine', 'livreur']));
+
+-- ----------------------------------------------------------------------------
+-- 7. Vidéos : colonnes utilisées par le site (badges, couleur d'accent) qui
+--    manquaient en base (l'édition d'une vidéo depuis l'admin échouait).
+-- ----------------------------------------------------------------------------
+ALTER TABLE public.landing_videos
+  ADD COLUMN IF NOT EXISTS highlight_tags TEXT[],
+  ADD COLUMN IF NOT EXISTS accent_scheme TEXT;
+ALTER TABLE public.landing_videos DROP CONSTRAINT IF EXISTS landing_videos_accent_scheme_check;
+ALTER TABLE public.landing_videos
+  ADD CONSTRAINT landing_videos_accent_scheme_check
+  CHECK (accent_scheme IS NULL OR accent_scheme IN ('amber', 'crimson', 'gold'));

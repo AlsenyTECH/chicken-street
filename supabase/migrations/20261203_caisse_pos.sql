@@ -109,11 +109,17 @@ CREATE POLICY "Staff open cash_sessions" ON public.cash_sessions
     public.is_staff(ARRAY['admin', 'cuisine']) AND status = 'open'
   );
 
--- Une session clôturée ne peut plus être modifiée
+-- Une session clôturée ne peut plus être modifiée.
+-- USING porte sur la ligne AVANT modification (seule une session ouverte peut
+-- être modifiée) ; WITH CHECK porte sur la ligne APRÈS (elle peut devenir
+-- « closed »). Sans WITH CHECK explicite, PostgreSQL réutilise USING pour la
+-- ligne après modification, et la clôture était refusée.
 DROP POLICY IF EXISTS "Staff close cash_sessions" ON public.cash_sessions;
 CREATE POLICY "Staff close cash_sessions" ON public.cash_sessions
   FOR UPDATE USING (
     public.is_staff(ARRAY['admin', 'cuisine']) AND status = 'open'
+  ) WITH CHECK (
+    public.is_staff(ARRAY['admin', 'cuisine'])
   );
 
 DROP POLICY IF EXISTS "Staff read order_payments" ON public.order_payments;

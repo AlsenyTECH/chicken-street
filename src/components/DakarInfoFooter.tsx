@@ -4,6 +4,7 @@ import React from "react";
 import Link from "next/link";
 import { Clock, MapPin, Phone } from "lucide-react";
 import { STREET_CHICKEN_COORDS, getGoogleMapsNavUrl } from "@/lib/utils";
+import { isSupabaseConfigured } from "@/lib/supabase";
 
 export default function DakarInfoFooter() {
   return (
@@ -84,9 +85,11 @@ export default function DakarInfoFooter() {
             <Link href="/commander" className="hover:text-white">
               Commander
             </Link>
-            <Link href="/suivi/stc-1042" className="hover:text-white">
-              Suivi
-            </Link>
+            {!isSupabaseConfigured() && (
+              <Link href="/suivi/stc-1042" className="hover:text-white">
+                Suivi
+              </Link>
+            )}
             <Link href="/admin" className="hover:text-white">
               Cuisine (KDS)
             </Link>

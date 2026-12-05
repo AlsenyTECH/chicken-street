@@ -6,6 +6,7 @@ import { usePathname } from "next/navigation";
 import { MapPin, ShoppingBag, UtensilsCrossed, Clock, User } from "lucide-react";
 import { useStreetChickenStore } from "@/lib/store";
 import { formatFCFA } from "@/lib/utils";
+import { isSupabaseConfigured } from "@/lib/supabase";
 
 export default function Navbar() {
   const pathname = usePathname();
@@ -74,12 +75,16 @@ export default function Navbar() {
           >
             Commander
           </Link>
-          <Link
-            href="/suivi/stc-1042"
-            className="transition-colors hover:text-[#FACC15]"
-          >
-            Suivi commande
-          </Link>
+          {/* Lien vers la commande de démo : inutile en ligne (le client reçoit
+              le lien de SA commande après validation) */}
+          {!isSupabaseConfigured() && (
+            <Link
+              href="/suivi/stc-1042"
+              className="transition-colors hover:text-[#FACC15]"
+            >
+              Suivi commande
+            </Link>
+          )}
           <Link
             href="/admin"
             className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
