@@ -55,6 +55,24 @@ import {
 /** Commandes avec leurs lignes et leurs encaissements (order_payments). */
 const ORDER_SELECT = "*, items:order_items(*), payments:order_payments(method, amount_fcfa)";
 
+/** Réponse des fonctions SQL place_online_order / create_pos_order. */
+interface ServerOrderResult {
+  id: string;
+  order_number: string;
+  created_at: string;
+  total_fcfa: number;
+  delivery_fee_fcfa?: number;
+  discount_fcfa?: number;
+  payment_method?: Order["payment_method"];
+  items: {
+    product_id: string;
+    product_name: string;
+    quantity: number;
+    unit_price_fcfa: number;
+    selected_options: string[];
+  }[];
+}
+
 /** PostgREST renvoie au plus 1000 lignes par requête. */
 const PAGE_SIZE = 1000;
 
@@ -157,6 +175,8 @@ interface StreetChickenContextValue {
   resetDemoData: () => void;
   staffRole: StaffRole | null;
   setStaffRole: (role: StaffRole | null) => void;
+  /** Recharge les données depuis Supabase (ex. après connexion du staff). */
+  reloadData: () => Promise<void>;
   // Caisse POS
   cashSessions: CashSession[];
   currentCashSession: CashSession | null;
@@ -179,6 +199,11 @@ interface StreetChickenContextValue {
     tableNumber: number,
     tendered: OrderPayment[]
   ) => Promise<{ settlement: PaymentSettlement; dueFcfa: number; orders: Order[] }>;
+  /**
+   * Suivi client d'UNE commande. En mode Supabase, passe par la fonction
+   * get_order_tracking (les commandes ne sont plus lisibles publiquement).
+   */
+  fetchTrackedOrder: (orderId: string) => Promise<Order | null>;
   // Dashboard
   /** Commandes créées dans [fromIso, toIso[ (requête dédiée en mode Supabase). */
   fetchOrdersBetween: (fromIso: string, toIso: string) => Promise<Order[]>;
@@ -607,54 +632,65 @@ export function StreetChickenProvider({
         })),
       };
 
+      let saved = newOrder;
       const supabase = getSupabaseClient();
       if (supabase) {
-        const { data: insertedOrder, error } = await supabase
-          .from("orders")
-          .insert({
-            order_number: newOrder.order_number,
+        // Le serveur recalcule prix, frais de livraison et numéro : le
+        // navigateur n'envoie que les choix du client (place_online_order).
+        const { data, error } = await supabase.rpc("place_online_order", {
+          p: {
             service_type: newOrder.service_type,
             table_number: newOrder.table_number,
             pickup_time: newOrder.pickup_time,
-            customer_name: newOrder.customer_name,
+            customer_name: serviceConfig.customerName.trim(),
             customer_phone: newOrder.customer_phone,
             delivery_address_text: newOrder.delivery_address_text,
             delivery_landmark: newOrder.delivery_landmark,
             delivery_lat: newOrder.delivery_lat,
             delivery_lng: newOrder.delivery_lng,
-            delivery_fee_fcfa: newOrder.delivery_fee_fcfa,
-            payment_method: newOrder.payment_method,
-            payment_status: newOrder.payment_status,
-            order_status: newOrder.order_status,
+            payment_method: paymentMethod,
             notes: newOrder.notes,
-            total_fcfa: newOrder.total_fcfa,
-          })
-          .select()
-          .single();
-
-        if (!error && insertedOrder) {
-          newOrder.id = insertedOrder.id;
-          await supabase.from("order_items").insert(
-            newOrder.items.map((it) => ({
-              order_id: insertedOrder.id,
-              product_id: it.product_id,
-              product_name: it.product_name,
-              quantity: it.quantity,
-              unit_price_fcfa: it.unit_price_fcfa,
-              selected_options: it.selected_options,
-            }))
+            items: cart.map((c) => ({
+              product_id: c.product.id,
+              quantity: c.quantity,
+              options: c.optionsSummary,
+            })),
+          },
+        });
+        if (error || !data) {
+          throw new CaisseError(
+            error?.message ?? "La commande n'a pas pu être enregistrée, réessayez."
           );
         }
+        const server = data as ServerOrderResult;
+        saved = {
+          ...newOrder,
+          id: server.id,
+          order_number: server.order_number,
+          created_at: server.created_at,
+          delivery_fee_fcfa: server.delivery_fee_fcfa ?? 0,
+          total_fcfa: server.total_fcfa,
+          payment_status: "pending",
+          items: server.items.map((l, idx) => ({
+            id: `${server.id}-item-${idx + 1}`,
+            order_id: server.id,
+            product_id: l.product_id,
+            product_name: l.product_name,
+            quantity: l.quantity,
+            unit_price_fcfa: l.unit_price_fcfa,
+            selected_options: l.selected_options,
+          })),
+        };
       }
 
       setOrders((prev) => {
-        const next = [newOrder, ...prev];
+        const next = [saved, ...prev];
         writeStorage(STORAGE_KEYS.orders, next);
         return next;
       });
       broadcastSync("orders");
       clearCart();
-      return newOrder;
+      return saved;
     },
     [
       cart,
@@ -917,69 +953,52 @@ export function StreetChickenProvider({
 
       const supabase = getSupabaseClient();
       if (supabase) {
-        const { data: inserted, error } = await supabase
-          .from("orders")
-          .insert({
-            order_number: order.order_number,
-            service_type: order.service_type,
-            table_number: order.table_number,
-            pickup_time: order.pickup_time,
-            customer_name: order.customer_name,
-            customer_phone: order.customer_phone,
-            delivery_fee_fcfa: 0,
-            payment_method: order.payment_method,
-            payment_status: order.payment_status,
-            order_status: order.order_status,
-            notes: order.notes,
-            total_fcfa: order.total_fcfa,
-            source: "pos",
-            discount_fcfa: order.discount_fcfa,
-            discount_reason: order.discount_reason,
+        // Une seule transaction côté serveur (create_pos_order) : commande,
+        // lignes et paiements sont enregistrés ensemble ou pas du tout. Le
+        // serveur recalcule les prix depuis le menu et vérifie le rôle staff.
+        const { data, error } = await supabase.rpc("create_pos_order", {
+          p: {
             cash_session_id: order.cash_session_id,
-          })
-          .select()
-          .single();
-        if (error || !inserted) {
+            service_type: input.serviceType,
+            table_number: order.table_number,
+            customer_name: input.customerName,
+            customer_phone: input.customerPhone,
+            notes: input.notes,
+            defer_payment: input.deferPayment === true,
+            discount: input.discount,
+            payments: order.payments ?? [],
+            items: input.lines.map((l) => ({
+              product_id: l.productId,
+              quantity: l.quantity,
+              options: l.options,
+              note: l.note ?? "",
+            })),
+          },
+        });
+        if (error || !data) {
           throw new CaisseError(
             `Commande refusée par le serveur : ${error?.message ?? "erreur inconnue"}`
           );
         }
-        const dbId = inserted.id as string;
+        const server = data as ServerOrderResult;
         order = {
           ...order,
-          id: dbId,
-          items: order.items.map((it) => ({ ...it, order_id: dbId })),
+          id: server.id,
+          order_number: server.order_number,
+          created_at: server.created_at,
+          total_fcfa: server.total_fcfa,
+          discount_fcfa: server.discount_fcfa ?? order.discount_fcfa,
+          payment_method: server.payment_method ?? order.payment_method,
+          items: server.items.map((l, idx) => ({
+            id: `${server.id}-item-${idx + 1}`,
+            order_id: server.id,
+            product_id: l.product_id,
+            product_name: l.product_name,
+            quantity: l.quantity,
+            unit_price_fcfa: l.unit_price_fcfa,
+            selected_options: l.selected_options,
+          })),
         };
-        // Limite connue : ces trois insertions ne sont pas dans une transaction.
-        const [itemsRes, payRes] = await Promise.all([
-          supabase.from("order_items").insert(
-            order.items.map((it) => ({
-              order_id: dbId,
-              product_id: it.product_id,
-              product_name: it.product_name,
-              quantity: it.quantity,
-              unit_price_fcfa: it.unit_price_fcfa,
-              selected_options: it.selected_options,
-            }))
-          ),
-          (order.payments ?? []).length > 0
-            ? supabase.from("order_payments").insert(
-                (order.payments ?? []).map((p) => ({
-                  order_id: dbId,
-                  method: p.method,
-                  amount_fcfa: p.amount_fcfa,
-                  cash_session_id: order.cash_session_id,
-                }))
-              )
-            : Promise.resolve({ error: null }),
-        ]);
-        if (itemsRes.error || payRes.error) {
-          throw new CaisseError(
-            `Commande ${order.order_number} créée, mais détail incomplet : ${
-              itemsRes.error?.message ?? payRes.error?.message
-            }. Vérifiez-la dans Supabase.`
-          );
-        }
       }
 
       const saved = order;
@@ -1158,44 +1177,33 @@ export function StreetChickenProvider({
       const result = settleTable(open, tendered, currentCashSession);
       if (!result.ok) throw new CaisseError(result.error);
       const sessionId = currentCashSession?.id ?? null;
+      let updates = result.updates;
 
       const supabase = getSupabaseClient();
       if (supabase) {
-        // Limite connue : pas de transaction (une fonction RPC serait plus sûre).
-        for (const u of result.updates) {
-          const { data: updated, error } = await supabase
-            .from("orders")
-            .update({
-              payment_status: "paid",
-              payment_method: u.payment_method,
-              cash_session_id: sessionId,
-            })
-            .eq("id", u.orderId)
-            .eq("payment_status", "pending") // ne jamais encaisser deux fois
-            .select("id");
-          if (error) throw new CaisseError(`Encaissement refusé : ${error.message}`);
-          // Un UPDATE qui ne touche aucune ligne ne renvoie PAS d'erreur avec
-          // supabase-js : on compte les lignes, sinon les paiements seraient
-          // enregistrés une 2e fois (autre poste plus rapide, état périmé).
-          if (!updated || updated.length !== 1) {
-            throw new CaisseError(
-              "Cette addition vient d'être encaissée sur un autre poste. Rien n'a été enregistré en double : actualisez la page."
-            );
-          }
-          if (u.payments.length === 0) continue; // commande à 0 FCFA (offerte)
-          const { error: payErr } = await supabase.from("order_payments").insert(
-            u.payments.map((p) => ({
-              order_id: u.orderId,
-              method: p.method,
-              amount_fcfa: p.amount_fcfa,
-              cash_session_id: sessionId,
-            }))
-          );
-          if (payErr) throw new CaisseError(`Paiement non enregistré : ${payErr.message}`);
+        // settle_table : verrouille les commandes de la table, vérifie que
+        // l'addition n'a pas changé (montant attendu), répartit les paiements
+        // et enregistre tout en une transaction. Un 2e poste qui encaisse la
+        // même table reçoit « Rien à encaisser » : pas de double paiement.
+        const { data, error } = await supabase.rpc("settle_table", {
+          p_table: tableNumber,
+          p_expected_due: result.dueFcfa,
+          p_payments: result.settlement.recordedPayments,
+        });
+        if (error || !data) {
+          throw new CaisseError(`Encaissement refusé : ${error?.message ?? "erreur inconnue"}`);
         }
+        const server = data as {
+          orders: { order_id: string; payments: OrderPayment[]; payment_method: Order["payment_method"] }[];
+        };
+        updates = server.orders.map((o) => ({
+          orderId: o.order_id,
+          payments: o.payments,
+          payment_method: o.payment_method,
+        }));
       }
 
-      const byId = new Map(result.updates.map((u) => [u.orderId, u]));
+      const byId = new Map(updates.map((u) => [u.orderId, u]));
       setOrders((prev) => {
         const next = prev.map((o) => {
           const u = byId.get(o.id);
@@ -1231,6 +1239,21 @@ export function StreetChickenProvider({
       };
     },
     [orders, currentCashSession, broadcastSync]
+  );
+
+  const fetchTrackedOrder = useCallback(
+    async (orderId: string): Promise<Order | null> => {
+      const supabase = getSupabaseClient();
+      if (!supabase) return getOrderById(orderId) ?? null;
+      // Les identifiants Supabase sont des UUID : inutile d'interroger sinon
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(orderId)) {
+        return null;
+      }
+      const { data, error } = await supabase.rpc("get_order_tracking", { p_id: orderId });
+      if (error) throw new CaisseError(`Suivi indisponible : ${error.message}`);
+      return (data as Order | null) ?? null;
+    },
+    [getOrderById]
   );
 
   // -------------------------------------------------------------------------
@@ -1310,6 +1333,7 @@ export function StreetChickenProvider({
     resetDemoData,
     staffRole,
     setStaffRole,
+    reloadData: loadSupabaseState,
     cashSessions,
     currentCashSession,
     openCashSession,
@@ -1321,6 +1345,7 @@ export function StreetChickenProvider({
     deleteTable,
     settleTableBill,
     fetchOrdersBetween,
+    fetchTrackedOrder,
   };
 
   return (

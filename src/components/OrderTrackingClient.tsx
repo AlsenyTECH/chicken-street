@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import {
   ArrowLeft,
@@ -22,7 +22,44 @@ import {
   getPaymentMethodLabel,
   getServiceLabel,
 } from "@/lib/utils";
-import { OrderStatus } from "@/types/street-chicken";
+import { Order, OrderStatus } from "@/types/street-chicken";
+
+/** Fréquence de rafraîchissement du suivi en mode Supabase. */
+const TRACKING_POLL_MS = 10_000;
+
+/**
+ * Commande suivie :
+ *  - mode démo : lue directement dans le store (synchronisé entre onglets) ;
+ *  - mode Supabase : lue via fetchTrackedOrder (fonction get_order_tracking),
+ *    puis relue toutes les 10 s, car le temps réel n'est plus ouvert au public.
+ */
+function useTrackedOrder(orderId: string): { order: Order | null | undefined; error: string | null } {
+  const { getOrderById, fetchTrackedOrder, isDemoMode } = useStreetChickenStore();
+  const [remote, setRemote] = useState<Order | null | undefined>(undefined);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isDemoMode) return;
+    let active = true;
+    const load = () =>
+      fetchTrackedOrder(orderId)
+        .then((o) => {
+          if (!active) return;
+          setRemote(o);
+          setError(null);
+        })
+        .catch((e: unknown) => active && setError(e instanceof Error ? e.message : "Suivi indisponible."));
+    void load();
+    const id = setInterval(load, TRACKING_POLL_MS);
+    return () => {
+      active = false;
+      clearInterval(id);
+    };
+  }, [isDemoMode, orderId, fetchTrackedOrder]);
+
+  if (isDemoMode) return { order: getOrderById(orderId) ?? null, error: null };
+  return { order: remote, error };
+}
 
 const STEPS: Array<{
   key: string;
@@ -65,12 +102,18 @@ function getStepIndex(status: OrderStatus): number {
 }
 
 export default function OrderTrackingClient({ orderId }: { orderId: string }) {
-  const { getOrderById, updateOrderStatus, isDemoMode, isHydrated } =
-    useStreetChickenStore();
+  const { updateOrderStatus, isDemoMode, isHydrated } = useStreetChickenStore();
+  const { order, error: trackingError } = useTrackedOrder(orderId);
 
-  const order = getOrderById(orderId);
+  if (trackingError && !order) {
+    return (
+      <div className="rounded-3xl border border-red-500/30 bg-red-500/10 p-10 text-center text-sm text-red-200">
+        {trackingError}
+      </div>
+    );
+  }
 
-  if (!isHydrated) {
+  if (!isHydrated || order === undefined) {
     return (
       <div className="rounded-3xl border border-white/10 bg-[#141416] p-10 text-center text-sm text-zinc-400">
         Chargement du suivi en temps réel...
@@ -95,12 +138,14 @@ export default function OrderTrackingClient({ orderId }: { orderId: string }) {
           >
             Retour à l&apos;accueil
           </Link>
-          <Link
-            href="/suivi/stc-1042"
-            className="rounded-xl border border-white/15 bg-white/5 px-5 py-2.5 text-sm font-bold text-white"
-          >
-            Voir commande démo STC-1042
-          </Link>
+          {isDemoMode && (
+            <Link
+              href="/suivi/stc-1042"
+              className="rounded-xl border border-white/15 bg-white/5 px-5 py-2.5 text-sm font-bold text-white"
+            >
+              Voir commande démo STC-1042
+            </Link>
+          )}
         </div>
       </div>
     );

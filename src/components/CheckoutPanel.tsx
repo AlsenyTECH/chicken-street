@@ -112,6 +112,11 @@ export default function CheckoutPanel({
         paymentStatus: "pending",
       });
       setConfirmedOrder(order);
+    } catch (err) {
+      // Refus du serveur (plat épuisé, adresse hors zone…) : message lisible
+      setFormError(
+        err instanceof Error ? err.message : "La commande n'a pas pu être envoyée, réessayez."
+      );
     } finally {
       setSubmitting(false);
     }

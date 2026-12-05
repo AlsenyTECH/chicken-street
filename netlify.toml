@@ -1,0 +1,17 @@
+# Déploiement Netlify (offre gratuite). Netlify détecte Next.js et installe
+# automatiquement son adaptateur (OpenNext) : rien d'autre à configurer.
+[build]
+  command = "npm run build"
+  publish = ".next"
+
+[build.environment]
+  NODE_VERSION = "24"
+
+# En-têtes de sécurité de base sur toutes les pages
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Frame-Options = "DENY"
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "strict-origin-when-cross-origin"
+    Permissions-Policy = "camera=(), microphone=(), geolocation=(self)"

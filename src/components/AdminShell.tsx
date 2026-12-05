@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
@@ -8,6 +8,7 @@ import {
   Calculator,
   LayoutGrid,
   ChefHat,
+  KeyRound,
   LogOut,
   RotateCcw,
   ShieldCheck,
@@ -24,13 +25,31 @@ export default function AdminShell({
   children: React.ReactNode;
 }) {
   const pathname = usePathname();
-  const { staffRole, setStaffRole, isDemoMode, resetDemoData } =
+  const { staffRole, setStaffRole, isDemoMode, resetDemoData, reloadData } =
     useStreetChickenStore();
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [authError, setAuthError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [showPasswordForm, setShowPasswordForm] = useState(false);
+
+  // Mode Supabase : le rôle mémorisé dans le navigateur ne suffit pas, il faut
+  // une session valide. Sans session (expirée, autre appareil…), on redemande
+  // la connexion au lieu d'afficher un back-office vide.
+  useEffect(() => {
+    const supabase = getSupabaseClient();
+    if (!supabase || !staffRole) return;
+    void supabase.auth.getSession().then(({ data }) => {
+      if (!data.session) setStaffRole(null);
+    });
+  }, [staffRole, setStaffRole]);
+
+  const handleLogout = async () => {
+    const supabase = getSupabaseClient();
+    if (supabase) await supabase.auth.signOut();
+    setStaffRole(null);
+  };
 
   const handleSupabaseLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -57,9 +76,19 @@ export default function AdminShell({
       .from("staff_profiles")
       .select("role")
       .eq("id", data.user.id)
-      .single();
+      .maybeSingle();
 
-    setStaffRole((profile?.role as StaffRole) || "admin");
+    // Un compte sans profil staff n'a aucun droit : on refuse l'accès
+    // (avant, il recevait « admin » par défaut à l'écran).
+    if (!profile?.role) {
+      await supabase.auth.signOut();
+      setAuthError("Ce compte n'a pas encore de rôle staff. Demandez au gérant de vous l'attribuer.");
+      return;
+    }
+    setStaffRole(profile.role as StaffRole);
+    // Les données ont été chargées avant la connexion (en visiteur, donc sans
+    // les commandes) : on les recharge avec les droits staff.
+    await reloadData();
   };
 
   if (!staffRole) {
@@ -273,9 +302,19 @@ export default function AdminShell({
                 <span className="hidden sm:inline">Reset démo</span>
               </button>
             )}
+            {!isDemoMode && (
+              <button
+                type="button"
+                onClick={() => setShowPasswordForm((v) => !v)}
+                className="inline-flex items-center gap-1 rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-xs font-semibold text-zinc-300 hover:border-white/25"
+              >
+                <KeyRound className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Mot de passe</span>
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => setStaffRole(null)}
+              onClick={() => void handleLogout()}
               className="inline-flex items-center gap-1 rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs font-semibold text-red-300 hover:bg-red-500/20"
             >
               <LogOut className="h-3.5 w-3.5" />
@@ -283,9 +322,57 @@ export default function AdminShell({
             </button>
           </div>
         </div>
+        {showPasswordForm && <PasswordForm onDone={() => setShowPasswordForm(false)} />}
       </header>
 
       <main className="mx-auto max-w-7xl px-4 py-8 sm:px-6">{children}</main>
     </div>
+  );
+}
+
+/** Changement du mot de passe du compte staff connecté (mode Supabase). */
+function PasswordForm({ onDone }: { onDone: () => void }) {
+  const [password, setPassword] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (password.length < 10) {
+      setMessage({ ok: false, text: "10 caractères minimum." });
+      return;
+    }
+    if (password !== confirm) {
+      setMessage({ ok: false, text: "Les deux mots de passe diffèrent." });
+      return;
+    }
+    const supabase = getSupabaseClient();
+    if (!supabase) return;
+    setBusy(true);
+    const { error } = await supabase.auth.updateUser({ password });
+    setBusy(false);
+    if (error) {
+      setMessage({ ok: false, text: error.message });
+    } else {
+      setMessage({ ok: true, text: "Mot de passe modifié." });
+      setPassword("");
+      setConfirm("");
+      setTimeout(onDone, 1500);
+    }
+  };
+
+  const input = "rounded-xl border border-white/15 bg-[#0B0B0C] px-3 py-2 text-sm text-white";
+  return (
+    <form onSubmit={submit} className="mx-auto flex max-w-7xl flex-wrap items-center gap-2 px-4 pb-3 sm:px-6">
+      <input type="password" autoComplete="new-password" placeholder="Nouveau mot de passe" value={password} onChange={(e) => setPassword(e.target.value)} className={input} />
+      <input type="password" autoComplete="new-password" placeholder="Confirmer" value={confirm} onChange={(e) => setConfirm(e.target.value)} className={input} />
+      <button type="submit" disabled={busy} className="rounded-xl bg-[#F59E0B] px-4 py-2 text-xs font-extrabold text-black disabled:opacity-40">
+        {busy ? "…" : "Enregistrer"}
+      </button>
+      {message && (
+        <span className={`text-xs font-semibold ${message.ok ? "text-emerald-300" : "text-red-300"}`}>{message.text}</span>
+      )}
+    </form>
   );
 }
